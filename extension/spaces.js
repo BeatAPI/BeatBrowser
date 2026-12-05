@@ -216,7 +216,7 @@ export function createSpaces(chrome, cdp, { now = Date.now, uuid = () => crypto.
     await write(spaces);
     return {removed:failed.length ? 0 : 1, closed:closed.length, kept:kept.length, failed:failed.length};
   }
-  async function command(p, sid) {
+  async function command(p, sid, requestTabId) {
     if (!sid) fail('TaskSpace requires an identified local session.');
     return serial(async () => {
       const spaces = await read();
@@ -259,6 +259,10 @@ export function createSpaces(chrome, cdp, { now = Date.now, uuid = () => crypto.
         if (p.userConfirmed !== true) fail('Resume requires userConfirmed:true after the user asks to return control.');
         if (TERMINAL.has(s.state)) fail('A stopped or finished TaskSpace cannot resume. Start a new explicitly authorized task.');
         if(!pages(s).length || s.missingPages?.length) fail('Reconnect missing pages before continuing.');
+        const tabId = requestTabId ?? p.tabId;
+        if (tabId != null && (!pages(s).some(page => page.tabId === tabId) || (p.tabId != null && p.tabId !== tabId))) {
+          fail('Resume requires a linked page of this TaskSpace.');
+        }
         for (const page of pages(s)) {
           const tab = await chrome.tabs.get(page.tabId);
           if (tab.windowId !== s.windowId) fail('The task page moved out of its window; start a new task instead.');
