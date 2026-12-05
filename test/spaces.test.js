@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import vm from 'node:vm';
+import {readFileSync} from 'node:fs';
 import {createSpaces} from '../extension/spaces.js';
+import {CRED_URL, redactCreds} from '../extension/redact.js';
 function setup() {
   let data={},local={},time=1000,nextTab=9;let groups=new Map(); const calls=[],held=new Set(),tabs=new Map(),listeners={},windowState={id:4,state:"minimized",focused:false};
   let targetEpoch=0;
@@ -15,9 +18,81 @@ function setup() {
   };
   const cdp={retainBackground:async id=>held.add(id),releaseBackground:async id=>{held.delete(id);calls.push(['release',id]);},backgroundHeld:id=>held.has(id)};
   const spaces=createSpaces(chrome,cdp,{now:()=>time,uuid:()=> 'space-one'});
-  return{spaces,calls,held,tabs,groups,listeners,windowState,chrome,restart:()=>{targetEpoch++;data={};held.clear();return createSpaces(chrome,cdp,{now:()=>time});},advance:ms=>time+=ms,local:()=>local,reload:()=>{data={};held.clear();return createSpaces(chrome,cdp,{now:()=>time,uuid:()=> 'space-two'});}};
+  return{spaces,calls,held,tabs,groups,listeners,windowState,chrome,cdp,restart:()=>{targetEpoch++;data={};held.clear();return createSpaces(chrome,cdp,{now:()=>time});},advance:ms=>time+=ms,local:()=>local,reload:()=>{data={};held.clear();return createSpaces(chrome,cdp,{now:()=>time,uuid:()=> 'space-two'});}};
 }
 const open=h=>h.spaces.command({action:'open',url:'https://example.test',label:'test'},'a');
+// Exercise the extension dispatcher and ordinary handlers with the TaskSpace fixture.
+function dispatcher(h) {
+  const source = readFileSync(new URL('../extension/background.js', import.meta.url), 'utf8');
+  const block = (start, end) => source.slice(source.indexOf(start), source.indexOf(end));
+  const ignored = async () => '';
+  let response;
+  const effects = [];
+  const dispatch = vm.runInNewContext([
+    block('const NO_SLOT_CMDS', 'const BATCHABLE'),
+    block('async function guardCreds(', 'const seenKey'),
+    block('const HANDLERS =', 'const sleep ='),
+    'onMessage',
+  ].join('\n'), {
+    chrome: h.chrome, taskSpaces: h.spaces,
+    err: (code, message) => Object.assign(new Error(message), {code}),
+    resolveTab: async id => (await h.chrome.tabs.get(id)).id,
+    noteSession: ignored, registerTab: ignored, syncMark: ignored, actText: ignored,
+    coachNote: ignored, multiLineNote: ignored, driftNote: ignored, waitForReady: ignored,
+    markNavigated: ignored, veilMarks: ignored, CRED_URL, redactCreds,
+    snapshotAll: async () => ({text: 'Fixture page'}),
+    toContent: async (id, payload) => { effects.push([id, payload.__hc, payload.action]); return {text: 'Fixture page'}; },
+    cdp: {screenshot: async id => {effects.push([id, 'screenshot']); return {dataUrl: 'data:image/png;base64,AAAA'};}},
+    reply: (_id, ok, data) => { response = {ok, data}; },
+  });
+  return {effects, async send(cmd, params, sid = 'a', tabId = params.tabId) {
+    response = null;
+    await dispatch({type: 'cmd', id: 'test', cmd, params, sid, tabId});
+    return response;
+  }};
+}
+
+test('one confirmed resume with the managed tab restores ordinary browsing', async () => {
+  const h = setup();
+  const space = await open(h);
+  const scope = {spaceId: space.spaceId, tabId: space.tabId};
+  const d = dispatcher(h);
+  await h.spaces.humanCommand({action: 'handoff', ...scope});
+  for (const [cmd, params] of [['read_text', scope], ['screenshot', scope], ['navigate', {...scope, action: 'reload'}]]) {
+    assert.equal((await d.send(cmd, params)).data.code, 'SPACE_STOPPED');
+  }
+  assert.deepEqual(d.effects, []);
+  const resume = {...scope, action: 'resume'};
+  assert.equal((await d.send('spaces', resume)).data.code, 'SPACE_STOPPED');
+  const confirmed = {...resume, userConfirmed: true};
+  assert.equal((await d.send('spaces', confirmed, 'other')).data.code, 'SPACE_STOPPED');
+  assert.equal((await d.send('spaces', {...confirmed, tabId: 99})).data.code, 'SPACE_STOPPED');
+  assert.equal((await d.send('spaces', confirmed, 'a', 99)).data.code, 'SPACE_STOPPED');
+  const result = await d.send('spaces', confirmed);
+  assert.equal(result.data.state, 'running', result.data.message);
+  for (let i = 0; i < 2; i++) {
+    assert.equal((await d.send('read_text', scope)).data.text, 'Fixture page');
+    assert.match((await d.send('screenshot', scope)).data.dataUrl, /^data:image/);
+    assert.equal((await d.send('navigate', {...scope, action: 'reload'})).data.text, 'Fixture page');
+  }
+  const round = [[8, 'read_text', undefined], [8, 'screenshot'], [8, 'history', 'reload']];
+  assert.deepEqual(d.effects, [...round, ...round]);
+  assert.equal((await d.send('screenshot', {...scope, focus: true})).data.code, 'SPACE_STOPPED');
+  const history = await h.spaces.command({action: 'events', ...scope}, 'a');
+  assert.equal(history.events.filter(event => event.type === 'resumed').length, 1);
+  h.held.clear();
+  assert.equal((await d.send('read_text', scope)).data.code, 'SPACE_STOPPED');
+  assert.equal((await d.send('spaces', resume)).data.code, 'SPACE_STOPPED');
+  const retain = h.cdp.retainBackground;
+  h.cdp.retainBackground = async () => { throw new Error('Debugger permission disabled'); };
+  assert.equal((await d.send('spaces', confirmed)).data.state, 'interrupted');
+  h.cdp.retainBackground = retain;
+  assert.equal((await d.send('read_text', scope)).data.code, 'SPACE_STOPPED');
+  assert.equal((await d.send('spaces', resume)).data.code, 'SPACE_STOPPED');
+  assert.equal((await d.send('spaces', confirmed)).data.state, 'running');
+  await h.spaces.humanCommand({action: 'stop', ...scope});
+  assert.equal((await d.send('spaces', confirmed)).data.code, 'SPACE_STOPPED');
+});
 test('owned task opens minimized without changing a human tab or adding account storage',async()=>{
  const h=setup(),s=await open(h);assert.equal(s.state,'running');
  assert.deepEqual(h.calls[0],['create',{url:'https://example.test',state:'minimized',type:'normal'}]);

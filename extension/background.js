@@ -273,7 +273,9 @@ async function onMessage(msg) {
     const tabId = NO_SLOT_CMDS.has(msg.cmd) ? msg.tabId : await resolveTab(msg.tabId, msg.sid, ctx);
     
     
-    if (tabId) await taskSpaces.guard(tabId, msg.sid, {
+    // Resume validates the paused space and its page inside the serialized lifecycle command.
+    const isResume = msg.cmd === 'spaces' && msg.params?.action === 'resume';
+    if (tabId && !isResume) await taskSpaces.guard(tabId, msg.sid, {
       mayFocus: msg.params?.focus === true || (msg.cmd === 'ask' && msg.params?.focus !== false),
     });
     if (tabId && msg.sid && !NO_SLOT_CMDS.has(msg.cmd)) await registerTab(msg.sid, tabId);
@@ -1616,7 +1618,7 @@ chrome.tabs.onUpdated.addListener((tabId, info) => {
 });
 
 const HANDLERS = {
-  async spaces(p, tabId, ctx) { return taskSpaces.command(p, ctx?.sid); },
+  async spaces(p, tabId, ctx) { return taskSpaces.command(p, ctx?.sid, tabId); },
   async fast_open(p, tabId) { return fastOpen(p, tabId); },
   async fast_snapshot(p, tabId) { return fastObserve(p, tabId, 'fast_snapshot'); },
   async fast_act(p, tabId) { return fastPerform(p, tabId); },
