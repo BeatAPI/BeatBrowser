@@ -22,7 +22,8 @@ function makeSessionId(client) {
 export class BridgeClient {
   
   
-  constructor({ client = 'unknown', sessionId, label } = {}) {
+  constructor({ client = 'unknown', sessionId, label, managed = false } = {}) {
+    this.managed = managed;
     this.client = client;
     this.label = label;
     this.pinnedSid = !!sessionId;
@@ -95,7 +96,7 @@ export class BridgeClient {
       if (signal?.aborted) { cancel(); return; }
 
       ws.onerror = fail;
-      ws.onopen = () => ws.send(JSON.stringify({ type: 'hello', role: 'agent', token: info.token, client: this.client, label: this.label, sessionId: this.sessionId, v: 1 }));
+      ws.onopen = () => ws.send(JSON.stringify({ type: 'hello', role: 'agent', token: info.token, client: this.client, label: this.label, sessionId: this.sessionId, managed:this.managed, v: 1 }));
       ws.onmessage = (ev) => {
         const msg = JSON.parse(ev.data);
         if (msg.type === 'welcome') {
@@ -136,9 +137,9 @@ export class BridgeClient {
 
   
   
-  close() {
+  close({completed = false} = {}) {
     this.#failAll('Client closed the connection');
-    try { this.ws?.close(1000, 'bye'); } catch {  }
+    try { this.ws?.close(1000, completed ? 'tasks-complete' : 'bye'); } catch {  }
     this.ws = null;
   }
 

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import {readFileSync} from 'node:fs';
+import {createReadBudget} from '../extension/read-budget.js';
 import {createSpaces} from '../extension/spaces.js';
 import {CRED_URL, redactCreds} from '../extension/redact.js';
 function setup() {
@@ -14,7 +15,7 @@ function setup() {
     windows:{get:async()=>({...windowState}),create:async p=>{calls.push(['create',p]);tabs.set(8,{id:8,windowId:4,url:p.url});return{id:4,tabs:[{id:8}]};},update:async(id,p)=>{calls.push(['window',id,p]);Object.assign(windowState,p);if(p.state==='minimized')windowState.focused=false;},onFocusChanged:{addListener:fn=>listeners.focus=fn}},
     tabs:{ungroup:async id=>{calls.push(['ungroup',id]);tabs.get(id).groupId=-1;},get:async id=>tabs.get(id),update:async(id,p)=>{calls.push(['tab-update',id,p]);Object.assign(tabs.get(id),p);},create:async p=>{calls.push(['tab-create',p]);const tab={id:nextTab++,windowId:p.windowId,url:p.url};tabs.set(tab.id,tab);return tab;},remove:async id=>{calls.push(['tab-remove',id]);tabs.delete(id);},group:async p=>{const id=p.groupId ?? groups.size+1;groups.set(id,{...(groups.get(id)||{id,windowId:p.createProperties?.windowId}),title:groups.get(id)?.title || ''});for(const tabId of p.tabIds)tabs.get(tabId).groupId=id;return id;},query:async p=>[...tabs.values()].filter(t=>p.windowId===undefined || t.windowId===p.windowId),onCreated:{addListener:fn=>listeners.created=fn},onRemoved:{addListener:fn=>listeners.remove=fn}},
     notifications:{create:async(id,p)=>{calls.push(['notification',id,p]);}},
-    alarms:{create(){},onAlarm:{addListener:fn=>listeners.alarm=fn}}
+    alarms:{create(name,options){calls.push(['alarm',name,options]);},onAlarm:{addListener:fn=>listeners.alarm=fn}}
   };
   const cdp={retainBackground:async id=>held.add(id),releaseBackground:async id=>{held.delete(id);calls.push(['release',id]);},backgroundHeld:id=>held.has(id)};
   const spaces=createSpaces(chrome,cdp,{now:()=>time,uuid:()=> 'space-one'});
@@ -34,7 +35,7 @@ function dispatcher(h) {
     block('const HANDLERS =', 'const sleep ='),
     'onMessage',
   ].join('\n'), {
-    chrome: h.chrome, taskSpaces: h.spaces,
+    chrome: h.chrome, taskSpaces: h.spaces, readBudget: createReadBudget(),
     err: (code, message) => Object.assign(new Error(message), {code}),
     resolveTab: async id => (await h.chrome.tabs.get(id)).id,
     noteSession: ignored, registerTab: ignored, syncMark: ignored, actText: ignored,
@@ -95,7 +96,7 @@ test('one confirmed resume with the managed tab restores ordinary browsing', asy
 });
 test('owned task opens minimized without changing a human tab or adding account storage',async()=>{
  const h=setup(),s=await open(h);assert.equal(s.state,'running');
- assert.deepEqual(h.calls[0],['create',{url:'https://example.test',state:'minimized',type:'normal'}]);
+ assert.deepEqual(h.calls.find(c=>c[0]==='create'),['create',{url:'https://example.test',state:'minimized',type:'normal'}]);
  await h.spaces.guard(8,'a');await assert.rejects(h.spaces.guard(8,'b'),/another session/);
  await assert.rejects(h.spaces.guard(8,'a',{mayFocus:true}),/handoff/);
 });
@@ -347,4 +348,313 @@ test('migration preserves a renamed personal group and leaves its pages unlinked
  await h.chrome.storage.local.set({beatTaskArchive:saved});
  const s=(await h.restart().humanCommand({action:'list'})).spaces[0];
  assert.equal(s.pages.length,0);assert.equal(h.tabs.get(8).groupId,7);
+});
+
+const TEN_MINUTES = 10 * 60 * 1000;
+const sweep = async (h, spaces = h.spaces, name = 'beat-space-leases') => {
+ h.listeners.alarm({name});
+ return (await spaces.humanCommand({action:'list'})).spaces;
+};
+test('finished and stopped tasks close at ten minutes, never earlier',async()=>{
+ for (const action of ['finish','stop']) {
+  const h=setup();await open(h);
+  const ended=await h.spaces.command({action,spaceId:'space-one'},'a');
+  assert.equal(ended.autoCloseAt,1000+TEN_MINUTES);
+  assert(h.calls.some(c=>c[0]==='alarm' && c[1]==='beat-space-cleanup:space-one' && c[2].when===ended.autoCloseAt));
+  h.advance(TEN_MINUTES-1);assert.equal((await sweep(h)).length,1);assert(h.tabs.has(8));
+  h.advance(1);assert.deepEqual(await sweep(h,h.spaces,'beat-space-cleanup:space-one'),[]);
+  assert.equal(h.tabs.has(8),false);assert.equal(h.held.size,0);
+ }
+});
+test('repeat finish and unrelated updates do not extend the cleanup deadline',async()=>{
+ const h=setup();await open(h);
+ await h.spaces.command({action:'finish',spaceId:'space-one'},'a');
+ h.advance(TEN_MINUTES-1);
+ await h.spaces.command({action:'finish',spaceId:'space-one'},'a');
+ await h.spaces.humanCommand({action:'notifications',spaceId:'space-one',notifications:true});
+ h.advance(1);assert.deepEqual(await sweep(h),[]);
+});
+test('automatic cleanup preserves adopted, handed-over, moved and unrelated pages',async()=>{
+ const h=setup();await open(h);
+ await h.spaces.command({action:'new-page',spaceId:'space-one',pageLabel:'moved',url:'https://example.test/moved'},'a');
+ h.tabs.get(9).windowId=99;
+ h.tabs.set(90,{id:90,windowId:4,url:'https://example.test/human'});
+ await h.spaces.command({action:'adopt',spaceId:'space-one',pageLabel:'user',tabId:90,userConfirmed:true},'a');
+ h.tabs.set(91,{id:91,windowId:4,url:'https://example.test/unmanaged'});
+ await h.spaces.command({action:'new-page',spaceId:'space-one',pageLabel:'close-me',url:'https://example.test/close'},'a');
+ await h.spaces.command({action:'finish',spaceId:'space-one'},'a');
+ await h.spaces.humanCommand({action:'handoff',spaceId:'space-one',pageLabel:'main'});
+ h.advance(TEN_MINUTES);assert.deepEqual(await sweep(h),[]);
+ assert.deepEqual([...h.tabs.keys()],[8,9,90,91]);
+});
+test('active, review-paused, expired and interrupted tasks never auto-close',async()=>{
+ for (const state of ['running','user','expired','interrupted']) {
+  const h=setup();await h.spaces.command({action:'open',url:'https://example.test',leaseMs:3600000},'a');
+  if(state==='user')await h.spaces.command({action:'report',spaceId:'space-one',needsConfirmation:true},'a');
+  if(state==='expired')h.advance(3600000);
+  if(state==='interrupted'){h.held.clear();await assert.rejects(h.spaces.guard(8,'a'),/detached/);}
+  h.advance(TEN_MINUTES);
+  const [s]=await sweep(h);assert.equal(s.state,state);assert.equal(s.autoCloseAt,null);assert(h.tabs.has(8));
+ }
+});
+test('reload preserves the end deadline and startup clears overdue tasks',async()=>{
+ const h=setup();await open(h);await h.spaces.command({action:'stop',spaceId:'space-one'},'a');
+ h.advance(TEN_MINUTES-1);
+ const restored=h.reload();const [s]=(await restored.humanCommand({action:'list'})).spaces;
+ assert.equal(s.autoCloseAt,1000+TEN_MINUTES);assert(h.tabs.has(8));
+ h.advance(1);
+ const again=h.reload();assert.deepEqual(await again.humanCommand({action:'list'}),{spaces:[]});assert(!h.tabs.has(8));
+});
+test('full browser restart does not auto-close tabs with unproven identities',async()=>{
+ const h=setup();await open(h);await h.spaces.command({action:'finish',spaceId:'space-one'},'a');
+ h.advance(TEN_MINUTES);
+ assert.deepEqual(await h.restart().humanCommand({action:'list'}),{spaces:[]});assert(h.tabs.has(8));
+});
+test('automatic cleanup retries failed closures without restarting the grace period',async()=>{
+ const h=setup();await open(h);await h.spaces.command({action:'stop',spaceId:'space-one'},'a');
+ const remove=h.chrome.tabs.remove;h.chrome.tabs.remove=async()=>{throw Error('Temporary failure');};
+ h.advance(TEN_MINUTES);const [s]=await sweep(h);
+ assert.equal(s.autoCloseAt,1000+TEN_MINUTES);assert(h.tabs.has(8));
+ h.chrome.tabs.remove=remove;h.advance(60000);assert.deepEqual(await sweep(h),[]);assert(!h.tabs.has(8));
+});
+test('legacy ended tasks receive ten minutes from upgrade instead of immediate closure',async()=>{
+ const h=setup();await open(h);await h.spaces.command({action:'finish',spaceId:'space-one'},'a');
+ const archive=h.local().beatTaskArchive;delete archive.tasks['space-one'].endedAt;
+ await h.chrome.storage.local.set({beatTaskArchive:archive});h.advance(TEN_MINUTES*2);
+ const restored=h.reload();const [s]=(await restored.humanCommand({action:'list'})).spaces;
+ assert.equal(s.autoCloseAt,1000+TEN_MINUTES*3);assert(h.tabs.has(8));
+ h.advance(TEN_MINUTES);assert.deepEqual(await sweep(h,restored),[]);
+});
+test('each task counts ten minutes from its own ending',async()=>{
+ const h=setup();let nextWindow=4;
+ h.chrome.windows.create=async p=>{const id=nextWindow++,tabId=id*10;h.tabs.set(tabId,{id:tabId,windowId:id,url:p.url});return{id,tabs:[{id:tabId}]};};
+ await open(h);await h.spaces.command({action:'finish',spaceId:'space-one'},'a');
+ h.advance(300000);
+ const restored=h.reload();await restored.command({action:'open',url:'https://example.test/second'},'b');
+ await restored.command({action:'stop',spaceId:'space-two'},'b');
+ h.advance(300000);
+ assert.deepEqual((await sweep(h,restored)).map(s=>s.spaceId),['space-two']);
+ assert(!h.tabs.has(40));assert(h.tabs.has(50));
+ h.advance(300000);assert.deepEqual(await sweep(h,restored),[]);assert(!h.tabs.has(50));
+});
+test('releasing the last page schedules card cleanup while leaving the released tab open',async()=>{
+ const h=setup();await open(h);
+ const s=await h.spaces.command({action:'release-page',spaceId:'space-one',pageLabel:'main'},'a');
+ assert.equal(s.state,'finished');assert.equal(s.autoCloseAt,1000+TEN_MINUTES);
+ h.advance(TEN_MINUTES);assert.deepEqual(await sweep(h),[]);assert(h.tabs.has(8));
+});
+
+test('selective finish preserves a handed-over agent page',async()=>{
+  const h=setup(); const task=await open(h);
+  await h.spaces.humanCommand({action:'handoff',spaceId:task.spaceId});
+  const result=await h.spaces.command({action:'finish',spaceId:task.spaceId,keep:[]},'a');
+  assert.deepEqual(result.receipt.retained,['main']);
+  h.advance(TEN_MINUTES); await sweep(h);
+  assert(h.tabs.has(8));
+});
+test('owner exit distinguishes completion, lost connections and human review', async()=>{
+  for(const [completed,review,expected] of [[true,false,'finished'],[false,false,'interrupted'],[true,true,'user']]){
+    const h=setup(); const task=await open(h);
+    if(review) await h.spaces.command({action:'report',spaceId:task.spaceId,needsConfirmation:true},'a');
+    await h.spaces.ownerEnded('other',true,[task.spaceId]);
+    await h.spaces.ownerEnded('a',completed,[task.spaceId]);
+    const result=await h.spaces.command({action:'status', spaceId:task.spaceId},'a');
+    assert.equal(result.state,expected);
+    assert.equal(Boolean(result.autoCloseAt),expected==='finished');
+    assert.equal(h.held.size,0);
+  }
+});
+test('idle maintenance and unrelated tab closure do not persist task state',async()=>{
+  const h=setup(); await open(h);
+  h.chrome.debugger.getTargets=async()=>{throw Error('unexpected target enumeration')};
+  let writes=0; h.chrome.storage.local.set=async()=>{writes++};
+  await sweep(h); h.listeners.remove(100); await h.spaces.humanCommand({action:'list'});
+  assert.equal(writes,0);
+});
+
+const THIRTY_MINUTES = 30 * 60 * 1000;
+const THREE_MINUTES = 3 * 60 * 1000;
+
+test('empty interrupted and recovered cards auto-clear after grace period even with missingPages', async () => {
+  // Case 1: interrupted after its only page was closed (pages: [], missingPages non-empty).
+  const h1 = setup();
+  await open(h1);
+  h1.tabs.delete(8);
+  h1.listeners.remove(8);
+  const [interrupted] = (await h1.spaces.humanCommand({ action: 'list' })).spaces;
+  assert.equal(interrupted.state, 'interrupted');
+  assert.equal(interrupted.pages.length, 0);
+  assert.equal(interrupted.missingPages.length, 1);
+  h1.advance(TEN_MINUTES - 1);
+  assert.equal((await sweep(h1)).length, 1);
+  h1.advance(1);
+  assert.deepEqual(await sweep(h1), []);
+  assert.equal(h1.local().beatEmptyTaskHistory[0].id, 'space-one');
+
+  // Case 2: recovered after browser restart (pages: [], missingPages non-empty).
+  const h2 = setup();
+  await open(h2);
+  const restored = h2.restart();
+  const [recovered] = (await restored.humanCommand({ action: 'list' })).spaces;
+  assert.equal(recovered.state, 'recovered');
+  assert.equal(recovered.pages.length, 0);
+  assert.equal(recovered.missingPages.length, 1);
+  h2.advance(TEN_MINUTES - 1);
+  assert.equal((await sweep(h2, restored)).length, 1);
+  h2.advance(1);
+  assert.deepEqual(await sweep(h2, restored), []);
+  assert(h2.tabs.has(8));
+});
+
+test('stale interrupted and expired tasks auto-cleanup after 30 minutes while protecting user and handed-over pages', async () => {
+  for (const mode of ['interrupted', 'expired']) {
+    const h = setup();
+    await h.spaces.command({ action: 'open', url: 'https://example.test', leaseMs: 60000 }, 'a');
+    await h.spaces.command({ action: 'new-page', spaceId: 'space-one', pageLabel: 'agent-two', url: 'https://example.test/two' }, 'a');
+    await h.spaces.command({ action: 'new-page', spaceId: 'space-one', pageLabel: 'moved', url: 'https://example.test/moved' }, 'a');
+    h.tabs.set(90, { id: 90, windowId: 4, url: 'https://example.test/human' });
+    await h.spaces.command({ action: 'adopt', spaceId: 'space-one', pageLabel: 'user', tabId: 90, userConfirmed: true }, 'a');
+    h.tabs.get(10).windowId = 99;
+
+    if (mode === 'interrupted') {
+      h.held.clear();
+      await assert.rejects(h.spaces.guard(8, 'a'), /detached/);
+    } else {
+      h.advance(60001);
+      await sweep(h);
+      assert.equal((await h.spaces.command({ action: 'status', spaceId: 'space-one' }, 'a')).state, 'expired');
+    }
+
+    // Just before 30 minutes: space and agent pages remain intact.
+    h.advance(THIRTY_MINUTES - 1);
+    const [stillThere] = await sweep(h);
+    assert.equal(stillThere.state, mode);
+    assert(h.tabs.has(8));
+    assert(h.tabs.has(9));
+
+    // At 30 minutes: agent pages (8, 9) close; moved (10) and user-adopted (90) stay open.
+    h.advance(1);
+    assert.deepEqual(await sweep(h), []);
+    assert.equal(h.tabs.has(8), false);
+    assert.equal(h.tabs.has(9), false);
+    assert.equal(h.tabs.has(10), true);
+    assert.equal(h.tabs.has(90), true);
+  }
+
+  // Verify a handed-over page inside a stale recovered task is preserved on 30-minute cleanup.
+  const h = setup();
+  await open(h);
+  await h.spaces.command({ action: 'new-page', spaceId: 'space-one', pageLabel: 'extra', url: 'https://example.test/extra' }, 'a');
+  await h.spaces.humanCommand({ action: 'handoff', spaceId: 'space-one', pageLabel: 'main' });
+  const restored = h.reload();
+  const [rec] = (await restored.humanCommand({ action: 'list' })).spaces;
+  assert.equal(rec.state, 'recovered');
+  h.advance(THIRTY_MINUTES);
+  assert.deepEqual(await sweep(h, restored), []);
+  assert.equal(h.tabs.has(8), true);
+  assert.equal(h.tabs.has(9), false);
+
+  // User-owned (review/handoff) spaces never auto-clean even after 30+ minutes.
+  const u = setup();
+  await open(u);
+  await u.spaces.command({ action: 'report', spaceId: 'space-one', needsConfirmation: true }, 'a');
+  u.advance(THIRTY_MINUTES * 2);
+  const [userSpace] = await sweep(u);
+  assert.equal(userSpace.state, 'user');
+  assert.equal(u.tabs.has(8), true);
+});
+
+test('idle maintenance discards non-running and idle background agent tabs safely', async () => {
+  const h = setup();
+  const discarded = [];
+  h.chrome.tabs.discard = async id => {
+    discarded.push(id);
+    const tab = h.tabs.get(id);
+    if (tab) tab.discarded = true;
+  };
+  await open(h);
+  await h.spaces.command({ action: 'new-page', spaceId: 'space-one', pageLabel: 'bg', url: 'https://example.test/bg' }, 'a');
+  h.tabs.get(8).active = true;
+  h.tabs.get(9).active = false;
+  h.tabs.set(90, { id: 90, windowId: 4, url: 'https://example.test/user', active: false });
+  await h.spaces.command({ action: 'adopt', spaceId: 'space-one', pageLabel: 'user', tabId: 90, userConfirmed: true }, 'a');
+
+  // Active running task under 3 minutes: nothing discarded.
+  h.advance(THREE_MINUTES - 1);
+  await sweep(h);
+  assert.deepEqual(discarded, []);
+
+  // Guard refreshes tab 9 activity, so after 1ms it is still active and not discarded.
+  await h.spaces.guard(9, 'a');
+  h.advance(1);
+  await sweep(h);
+  assert.deepEqual(discarded, []);
+
+  // After 3 minutes idle: background agent tab 9 is discarded; active tab 8 and user tab 90 are untouched.
+  h.advance(THREE_MINUTES);
+  await sweep(h);
+  assert.deepEqual(discarded, [9]);
+
+  // Repeating sweep does not re-discard an already discarded tab.
+  await sweep(h);
+  assert.deepEqual(discarded, [9]);
+
+  // In finished state, non-active agent tab is discarded immediately on sweep even before 3 minutes; errors are caught.
+  h.tabs.get(8).active = false;
+  h.chrome.tabs.discard = async id => {
+    discarded.push(id);
+    throw new Error('Cannot discard tab');
+  };
+  await h.spaces.command({ action: 'finish', spaceId: 'space-one' }, 'a');
+  await sweep(h);
+  assert.deepEqual(discarded, [9, 8]);
+});
+
+test('global agent page cap blocks new spaces/pages across sessions until pages are released', async () => {
+  const h = setup();
+  let nextWindow = 10, nextId = 1;
+  h.chrome.windows.create = async p => {
+    const winId = nextWindow++;
+    const tabId = winId * 10;
+    h.tabs.set(tabId, { id: tabId, windowId: winId, url: p.url });
+    return { id: winId, tabs: [{ id: tabId }] };
+  };
+  const spaces = createSpaces(h.chrome, {
+    retainBackground: async id => h.held.add(id),
+    releaseBackground: async id => { h.held.delete(id); },
+    backgroundHeld: id => h.held.has(id),
+  }, { now: () => 1000, uuid: () => `space-${nextId++}` });
+
+  // Open 2 spaces from different owners and fill up to 10 global agent pages (5 + 5).
+  const s1 = await spaces.command({ action: 'open', url: 'https://example.test/1' }, 'owner-1');
+  for (let i = 1; i <= 4; i++) {
+    await spaces.command({ action: 'new-page', spaceId: s1.spaceId, pageLabel: `p${i}`, url: `https://example.test/1/${i}` }, 'owner-1');
+  }
+  const s2 = await spaces.command({ action: 'open', url: 'https://example.test/2' }, 'owner-2');
+  for (let i = 1; i <= 4; i++) {
+    await spaces.command({ action: 'new-page', spaceId: s2.spaceId, pageLabel: `q${i}`, url: `https://example.test/2/${i}` }, 'owner-2');
+  }
+
+  // 11th agent page via new-page or open must fail with clear guidance.
+  await assert.rejects(
+    spaces.command({ action: 'new-page', spaceId: s2.spaceId, pageLabel: 'overflow', url: 'https://example.test/overflow' }, 'owner-2'),
+    /Global agent page limit \(10\).*close-page.*finish/,
+  );
+  await assert.rejects(
+    spaces.command({ action: 'open', url: 'https://example.test/3' }, 'owner-3'),
+    /Global agent page limit \(10\).*close-page.*finish/,
+  );
+
+  // Adopting a user tab does not count as opening a new agent page.
+  h.tabs.set(500, { id: 500, windowId: s1.windowId, url: 'https://example.test/existing' });
+  await spaces.command({ action: 'adopt', spaceId: s1.spaceId, pageLabel: 'adopted', tabId: 500, userConfirmed: true }, 'owner-1');
+
+  // Closing one agent page frees a slot for new-page.
+  await spaces.command({ action: 'close-page', spaceId: s1.spaceId, pageLabel: 'p4' }, 'owner-1');
+  await spaces.command({ action: 'new-page', spaceId: s2.spaceId, pageLabel: 'q5', url: 'https://example.test/2/5' }, 'owner-2');
+
+  // Finishing s1 frees its remaining agent pages so owner-3 can open a space.
+  await spaces.command({ action: 'finish', spaceId: s1.spaceId }, 'owner-1');
+  const s3 = await spaces.command({ action: 'open', url: 'https://example.test/3' }, 'owner-3');
+  assert.equal(s3.state, 'running');
 });

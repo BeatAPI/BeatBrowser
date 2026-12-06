@@ -48,4 +48,6 @@ Report real progress with report. Set needsConfirmation:true to pause without br
 
 JavaScript-capable agents can use the same transport through [the SDK](../../docs/JAVASCRIPT.md). TaskSpace notifications are opt-in and only report changed progress. Background screenshots may be unavailable on minimized macOS Chrome; use DOM evidence or request an explicit handoff.
 
+When task work succeeds, finish its TaskSpace before returning the final result. A task waiting for user input must report `needsConfirmation:true`. JavaScript executors should use `browser.withSpace(options, work)` to wire these lifecycle signals automatically.
+
 After an extension or bridge reconnect, call spaces list in the selected profile to recover routing. Recovered tasks remain paused. A different agent session may claim a recovered task with userConfirmed:true only when the user explicitly authorizes taking it over; claim does not resume execution. Ask the user to associate missing pages in the workspace before continuing. Never replay an interrupted submission merely because the connection returned.

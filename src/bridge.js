@@ -12,6 +12,7 @@ import { DEFAULT_PORT, writeBridgeInfo, newToken, tokenEquals, audit, ensureHome
 import { VERSION } from './lib/version.js';
 
 import { scrubProse } from '../extension/redact.js';
+import { createFastSettings } from './fast-agent/settings.js';
 
 export { VERSION };
 const PROTOCOL = 1;
@@ -23,7 +24,8 @@ const EXT_PROBE_MS = 15000;
 const ORPHAN_GRACE_MS = 15000;       
 
 export function startBridge({ port = DEFAULT_PORT, token = newToken(), writeInfo = true, orphanGraceMs = ORPHAN_GRACE_MS,
-  silenceMs = EXT_SILENCE_MS, probeMs = EXT_PROBE_MS, tickMs = 20000, auditFn = audit } = {}) {
+  silenceMs = EXT_SILENCE_MS, probeMs = EXT_PROBE_MS, tickMs = 20000, auditFn = audit,
+  fastSettings = createFastSettings() } = {}) {
   if (writeInfo) ensureHome();
   const audit = auditFn;
 
@@ -143,7 +145,7 @@ export function startBridge({ port = DEFAULT_PORT, token = newToken(), writeInfo
       route(ws, msg);
     });
 
-    ws.on('close', () => {
+    ws.on('close', (code, reason) => {
       clearTimeout(helloTimer);
       if (agents.delete(ws)) {
         for (const [key, run] of fastOwners) {
@@ -164,7 +166,21 @@ export function startBridge({ port = DEFAULT_PORT, token = newToken(), writeInfo
         
         
         
+        const lastOwner = ws.managed && !liveSessions().includes(ws.sid);
+        const completed = code === 1000 && reason.toString() === 'tasks-complete' &&
+          ![...pending.values()].some(request => request.agent.sid === ws.sid);
         for (const e of liveExtensions()) {
+          if (lastOwner) {
+            const finished = [], interrupted = [];
+            for (const [id, owner] of spaceOwners) {
+              if (owner.extension === e && owner.sid === ws.sid) {
+                (completed && owner.agent === ws ? finished : interrupted).push(id);
+                spaceOwners.delete(id);
+              }
+            }
+            if (finished.length) send(e, {type:'event',event:'owner-ended',sid:ws.sid,completed:true,spaceIds:finished});
+            send(e, {type:'event',event:'owner-ended',sid:ws.sid,completed:false,spaceIds:interrupted});
+          }
           send(e, { type: 'event', event: 'sessions', live: liveSessions() });
         }
       }
@@ -265,6 +281,7 @@ export function startBridge({ port = DEFAULT_PORT, token = newToken(), writeInfo
       ws.label = typeof msg.label === 'string' && msg.label ? msg.label.slice(0, 40) : undefined;
       
       
+      ws.managed = msg.managed === true;
       ws.sid = msg.sessionId || `conn:${ws.connId}`;
       log(`agent connected: ${ws.label || ws.client} (${ws.client}, session ${ws.sid})`);
       const ext = primary();
@@ -286,6 +303,18 @@ export function startBridge({ port = DEFAULT_PORT, token = newToken(), writeInfo
   }
 
   function route(ws, msg) {
+    // Settings never enter command dispatch, audit logs, queues or agent responses.
+    if (msg.type === 'fast_settings') {
+      if (!extensions.has(ws) || typeof msg.id !== 'string' || msg.id.length > 80) return;
+      void fastSettings.handle(msg.params).then(data => {
+        send(ws, { type: 'fast_settings_result', id: msg.id, data });
+      }).catch(error => {
+        const code = ['INVALID_SETTINGS', 'FAST_PROCESS_DISABLED', 'MISSING_API_KEY', 'INVALID_API_KEY', 'PROVIDER_HTTP_ERROR', 'INVALID_DECISION', 'INVALID_RESPONSE', 'NETWORK_ERROR', 'TIMEOUT'].includes(error.code)
+          ? error.code : 'SETTINGS_FAILED';
+        send(ws, { type: 'fast_settings_result', id: msg.id, error: code });
+      });
+      return;
+    }
     // agent → extension
     if (msg.type === 'cmd') {
       if (!agents.has(ws)) return;
@@ -436,13 +465,13 @@ export function startBridge({ port = DEFAULT_PORT, token = newToken(), writeInfo
       audit({ ev: 'res', id: key, cmd: p.cmd, ok: msg.ok, ms: Date.now() - p.startedAt, error: msg.error?.code,
         bytes: msg.ok ? JSON.stringify(msg.data ?? '').length : undefined });
       if (p.cmd === 'spaces' && ['open','claim'].includes(p.action) && msg.ok && msg.data?.spaceId) {
-        spaceOwners.set(msg.data.spaceId, {sid:p.agent.sid,extension:ws,tabIds:new Set(msg.data.pages?.map(page=>page.tabId) || [msg.data.tabId])});
+        spaceOwners.set(msg.data.spaceId, {agent:p.agent,sid:p.agent.sid,extension:ws,tabIds:new Set(msg.data.pages?.map(page=>page.tabId) || [msg.data.tabId])});
       }
       if(p.cmd==='spaces' && p.action==='list' && msg.ok && Array.isArray(msg.data?.spaces)) {
-        for(const space of msg.data.spaces) if(space.owned!==false && Array.isArray(space.pages)) {
+        for(const space of msg.data.spaces) if(space.owned!==false && !['finished','stopped'].includes(space.state) && Array.isArray(space.pages)) {
           const existing=spaceOwners.get(space.spaceId);
           if(!existing || (existing.sid===p.agent.sid && existing.extension===ws)) {
-            spaceOwners.set(space.spaceId,{sid:p.agent.sid,extension:ws,tabIds:new Set(space.pages.map(page=>page.tabId))});
+            spaceOwners.set(space.spaceId,{agent:existing?.agent || p.agent,sid:p.agent.sid,extension:ws,tabIds:new Set(space.pages.map(page=>page.tabId))});
           }
         }
       }
@@ -450,7 +479,12 @@ export function startBridge({ port = DEFAULT_PORT, token = newToken(), writeInfo
         const owner=spaceOwners.get(p.spaceId);
         if (owner?.extension===ws) owner.tabIds=new Set(msg.data.pages.map(page=>page.tabId));
       }
-      if (p.cmd === 'spaces' && p.action === 'finish' && msg.ok) spaceOwners.delete(p.spaceId);
+      if (p.cmd === 'spaces' && ['finish','finish-if-running'].includes(p.action) && msg.ok && ['finished','stopped'].includes(msg.data?.state)) spaceOwners.delete(p.spaceId);
+      if (p.agent.managed && !agents.has(p.agent) && !liveSessions().includes(p.agent.sid) && p.cmd === 'spaces' &&
+          ['open','claim'].includes(p.action) && msg.ok && msg.data?.spaceId) {
+        send(ws, {type:'event', event:'owner-ended', sid:p.agent.sid, completed:false, spaceIds:[msg.data.spaceId]});
+        spaceOwners.delete(msg.data.spaceId);
+      }
       const { __k, ...clean } = msg;
       send(p.agent, clean);
       return;

@@ -13,6 +13,8 @@ export function taskPresentation(space, locale = 'en') {
     'page-moved':'Page moved. Check before continuing.',
     'popup-outside':'External popup. Check before continuing.',
     'control-unavailable':'Background control unavailable.',
+    'owner-disconnected':'Task owner disconnected. Check before continuing.',
+    'executor-error':'Task stopped after an executor error.',
     interrupted:'Control lost. Check before continuing.',
     expired:'Session expired. Confirm to continue.',
   };

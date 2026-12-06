@@ -15,10 +15,12 @@ export function createTaskStore(chrome, {now=Date.now}={}) {
     // Read-only: getTargets does not attach a debugger or foreground a page.
     return (await chrome.debugger.getTargets()).filter(t=>t.type==='page' && Number.isInteger(t.tabId));
   }
-  async function persist(spaces) {
-    const identities=await targets();
+  async function persist(spaces, changedTabId) {
+    let identities;
     const archive=structuredClone(spaces);
     for(const s of Object.values(archive)) for(const page of s.pages || []) {
+      if (page.tabId !== changedTabId && page.targetId && page.fingerprint && page.windowId === s.windowId) continue;
+      identities ??= await targets();
       const tab=await chrome.tabs.get(page.tabId).catch(()=>null);
       if(tab && tab.windowId===s.windowId) {
         page.windowId=tab.windowId;
@@ -29,12 +31,21 @@ export function createTaskStore(chrome, {now=Date.now}={}) {
     await chrome.storage.local.set({[ARCHIVE]:{version:2,tasks:archive}});
     await chrome.storage.session.set({[KEY]:archive});
   }
-  async function reconcile(s, tabs, identities, groups=[]) {
+  async function archiveEmpty(space) {
+    const key = 'beatEmptyTaskHistory';
+    const prior = (await chrome.storage.local.get(key))[key] || [];
+    const receipt = {id:space.id, label:space.label, state:space.state, reason:space.pauseReason, archivedAt:now()};
+    await chrome.storage.local.set({[key]:[receipt, ...prior.filter(item => item.id !== space.id)].slice(0,32)});
+  }
+  const fingerprintsFor = tabs => Promise.all(tabs.map(async tab => ({
+    tab, fingerprint:await pageFingerprint(tab.url || tab.pendingUrl),
+  })));
+  async function reconcile(s, tabs, identities, groups=[], knownFingerprints) {
     // Version 1 used a uniquely named group. Read it only for migration; never
     // create a group or use numeric tab IDs alone to reattach an archived page.
     const candidates=groups.filter(g=>s.groupTitle && g.title===s.groupTitle);
     const group=candidates.length===1?candidates[0]:null;
-    const fingerprints=await Promise.all(tabs.map(async tab=>({tab,fingerprint:await pageFingerprint(tab.url || tab.pendingUrl)})));
+    const fingerprints = knownFingerprints || await fingerprintsFor(tabs);
     const records=[...(s.pages || []),...(s.missingPages || [])];
     const linked=[],missing=[],used=new Set();
     for(const record of records) {
@@ -82,13 +93,19 @@ export function createTaskStore(chrome, {now=Date.now}={}) {
         chrome.tabs.query({}),targets(),
         Object.values(tasks).some(s=>s.groupTitle)?chrome.tabGroups.query({}):Promise.resolve([]),
       ]);
-      for(const s of Object.values(tasks)) await reconcile(s,tabs,identities,groups);
+      if (Object.keys(tasks).length) {
+        const fingerprints = await fingerprintsFor(tabs);
+        for (const s of Object.values(tasks)) await reconcile(s,tabs,identities,groups,fingerprints);
+      }
     }
     // Save native identities before removing the old visual marker so a worker
     // restart during migration cannot lose page associations.
-    await persist(tasks);
-    await removeLegacyGroups(tasks);
-    await persist(tasks);
+    const migrateGroups = Object.values(tasks).some(s => s.groupTitle);
+    if (!session || migrateGroups) await persist(tasks);
+    if (migrateGroups) {
+      await removeLegacyGroups(tasks);
+      await persist(tasks);
+    }
   }
   async function ready() {
     initialized ||= initialize().catch(error=>{initialized=null;throw error;});
@@ -96,7 +113,7 @@ export function createTaskStore(chrome, {now=Date.now}={}) {
   }
   return {
     async read(){await ready();return (await chrome.storage.session.get(KEY))[KEY] || {};},
-    write:persist,
+    write:persist, archiveEmpty,
     async retry(s){const [tabs,identities]=await Promise.all([chrome.tabs.query({}),targets()]);await reconcile(s,tabs,identities);},
   };
 }
