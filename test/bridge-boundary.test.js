@@ -202,3 +202,26 @@ test('TaskSpace profile selection and page membership cannot fall back to anothe
   assert.equal((await response('old-owner')).error.code,'SPACE_STOPPED');
 
 });
+
+test('managed completion settles only owned spaces; transport loss interrupts and CLI connections can end between calls', async t => {
+  const server=startBridge({port:0,writeInfo:false,token:'synthetic-release-token',auditFn:()=>{}});
+  t.after(()=>server.close());await server.ready;
+  const port=server.wss.address().port;
+  const ext=await peer(port,true);hello(ext,true);
+  await until(()=>ext.messages.some(m=>m.type==='welcome'));
+  for(const [sid,managed,reason,expected] of [['done',true,'tasks-complete',true],['lost',true,'bye',false],['cli',false,'bye',null]]){
+    const agent=await peer(port);
+    agent.socket.send(JSON.stringify({type:'hello',role:'agent',token:server.token,sessionId:sid,managed}));
+    await until(()=>agent.messages.some(m=>m.type==='welcome'));
+    agent.socket.send(JSON.stringify({type:'cmd',id:sid,cmd:'spaces',params:{action:'open'}}));
+    await until(()=>ext.messages.some(m=>m.type==='cmd'&&m.id===sid));
+    const cmd=ext.messages.find(m=>m.type==='cmd'&&m.id===sid);
+    ext.socket.send(JSON.stringify({type:'res',id:sid,__k:cmd.__k,ok:true,data:{spaceId:sid,pages:[{tabId:1}]}}));
+    await until(()=>agent.messages.some(m=>m.type==='res'));
+    const before=ext.messages.length;
+    agent.socket.close(1000,reason);
+    await until(()=>ext.messages.slice(before).some(m=>m.event==='sessions'));
+    const end=ext.messages.slice(before).find(m=>m.event==='owner-ended'&&m.spaceIds.includes(sid));
+    if(expected===null)assert.equal(end,undefined);else assert.equal(end.completed,expected);
+  }
+});

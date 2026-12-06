@@ -35,3 +35,10 @@ test('waiting for human control never sends a resume command',async()=>{
  await assert.rejects(task.waitForControl({signal:AbortSignal.abort()}));
  assert.equal(calls.some(c=>c.args?.action==='resume'),false);
 });
+
+test('scoped executor finalizes once on success and interrupts on error', async()=>{
+  const {browser,calls}=setup();
+  assert.equal(await browser.withSpace({url:'https://example.test'},async()=>42),42);
+  await assert.rejects(browser.withSpace({url:'https://example.test'},async()=>{throw Error('work failed')}),/work failed/);
+  assert.deepEqual(calls.map(c=>c.args.action),['open','finish-if-running','open','interrupt-if-running']);
+});

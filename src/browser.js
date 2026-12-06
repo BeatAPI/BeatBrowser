@@ -5,7 +5,7 @@ import { BridgeClient } from './lib/rpc.js';
 import { setTimeout as delay } from 'node:timers/promises';
 
 export function createBrowser({ client = 'javascript-agent', sessionId, bridge } = {}) {
-  const transport = bridge || new BridgeClient({ client, sessionId });
+  const transport = bridge || new BridgeClient({ client, sessionId, managed:true });
   let connecting;
   const call = async (name, params = {}, options = {}) => {
     if (!transport.ws) {
@@ -21,10 +21,22 @@ export function createBrowser({ client = 'javascript-agent', sessionId, bridge }
       if (state.state !== 'running') throw Object.assign(new Error('TaskSpace could not start. Inspect it before retrying.'), { code: 'SPACE_STOPPED', spaceId: state.spaceId });
       return new TaskSpace(call, state);
     },
+    async withSpace(options, work) {
+      const task = await this.openSpace(options);
+      let value;
+      try { value = await work(task); }
+      catch (error) {
+        // Preserve a review/handoff; suspend only a task that is still running.
+        await task.command('interrupt-if-running').catch(() => {});
+        throw error;
+      }
+      await task.command('finish-if-running');
+      return value;
+    },
     async listSpaces({ profileId } = {}) { return (await call('spaces', { action: 'list', profileId })).spaces; },
     async claimSpace(spaceId, {profileId, userConfirmed=false}={}) {return new TaskSpace(call,await call('spaces',{action:'claim',spaceId,profileId,userConfirmed}));},
     async space(spaceId) { return new TaskSpace(call, await call('spaces', { action: 'status', spaceId })); },
-    close() { transport.close(); },
+    close() { transport.close({completed:true}); },
   };
 }
 

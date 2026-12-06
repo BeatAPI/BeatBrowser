@@ -11,7 +11,12 @@ import { createWorkspacePages } from './workspace-pages.js';
 import { createContentTransport } from './content-transport.js';
 import { createWriteEvidence, writesText } from './write-evidence.js';
 const writeEvidence = createWriteEvidence(chrome);
-const taskSpaces = createSpaces(chrome, cdp);
+const networkReader = createNetworkReader(chrome, cdp, waitForReady);
+const readBudget = createReadBudget();
+chrome.tabs.onRemoved.addListener(id => readBudget.forget(id));
+const taskSpaces = createSpaces(chrome, cdp, { releaseCapture: id => networkReader.release(id) });
+import { createNetworkReader } from './network.js';
+import { createReadBudget } from './read-budget.js';
 const workspacePages = createWorkspacePages(chrome, taskSpaces);
 import { matchChallenge, hostOf, hostMatches, L2_ORIGINS_SEED } from './risk.js';
 import { CRED_URL, redactCreds } from './redact.js';
@@ -288,32 +293,30 @@ async function onMessage(msg) {
     
     
     
-    await noteSession(msg.sid, msg.label || msg.client, msg.live);
+
     
     
     const ctx = { sid: msg.sid, live: msg.live, adopted: false };
     const tabId = NO_SLOT_CMDS.has(msg.cmd) ? msg.tabId : await resolveTab(msg.tabId, msg.sid, ctx);
     
     
-    if (tabId) await taskSpaces.guard(tabId, msg.sid, {
+    const resume = msg.cmd === 'spaces' && msg.params?.action === 'resume';
+    if (tabId && !resume) await taskSpaces.guard(tabId, msg.sid, {
       mayFocus: msg.params?.focus === true || (msg.cmd === 'ask' && msg.params?.focus !== false),
     });
-    if (tabId && msg.sid && !NO_SLOT_CMDS.has(msg.cmd)) await registerTab(msg.sid, tabId);
-    let data = await handler(msg.params || {}, tabId, ctx);
-    
-    
-    
-    
-    
-    
-    const marked = tabId || data?.tabId;
-    if (marked) void syncMark(marked, { sid: msg.sid, act: actText(msg.cmd, msg.params) });
-    
-    
-    const tip = (await coachNote(msg.sid, msg.cmd)) + (await multiLineNote(msg.sid, msg.tabId, msg.cmd, tabId));
+    const dataAndTip = await readBudget.run(tabId, msg.sid, msg.cmd, msg.params || {}, async () => {
+      await noteSession(msg.sid, msg.label || msg.client, msg.live);
+      if (tabId && msg.sid && !NO_SLOT_CMDS.has(msg.cmd)) await registerTab(msg.sid, tabId);
+      const data = await handler(msg.params || {}, tabId, ctx);
+      const marked = tabId || data?.tabId;
+      if (marked) void syncMark(marked, { sid:msg.sid, act:actText(msg.cmd, msg.params), command:msg.cmd });
+      const tip = (await coachNote(msg.sid, msg.cmd)) + (await multiLineNote(msg.sid, msg.tabId, msg.cmd, tabId));
+      return {data, tip};
+    });
+    let {data, tip} = dataAndTip;
     if (tip) {
       if (typeof data === 'string') data += tip;
-      else if (data && typeof data.text === 'string') data.text += tip;
+      else if (data && typeof data.text === 'string') data = {...data, text:data.text + tip};
     }
     if (ctx.adopted) {
       
@@ -377,6 +380,10 @@ async function multiLineNote(sid, explicitTab, cmd, resolved) {
 //
 
 function onBridgeEvent(msg) {
+  if (msg.event === 'owner-ended') {
+    networkReader.disconnect(msg.sid);
+    return taskSpaces.ownerEnded(msg.sid, msg.completed === true, msg.spaceIds);
+  }
   if (msg.event !== 'sessions') return;
   
   return noteSession(null, null, msg.live).then(() => resyncMarks());
@@ -515,11 +522,24 @@ const sidClientKey = (sid) => `sidClient:${sid}`;
 
 const markEnabled = async () => !(await chrome.storage.local.get('markDisabled')).markDisabled;
 
+const knownClients = new Map();
+let knownLive;
 async function noteSession(sid, client, live) {
   const patch = {};
-  if (sid && client) patch[sidClientKey(sid)] = client;
-  if (Array.isArray(live)) patch[LIVE_SIDS] = live;
-  if (Object.keys(patch).length) await chrome.storage.session.set(patch).catch(() => {});
+  const signature = Array.isArray(live) ? JSON.stringify(live) : undefined;
+  if (sid && client && knownClients.get(sid) !== client) patch[sidClientKey(sid)] = client;
+  if (signature !== undefined && signature !== knownLive) patch[LIVE_SIDS] = live;
+  if (!Object.keys(patch).length) return;
+  try {
+    await chrome.storage.session.set(patch);
+    if (sid && client) knownClients.set(sid,client);
+    if (signature !== undefined) {
+      knownLive = signature;
+      if (knownClients.size > 64) for (const owner of knownClients.keys()) {
+        if (!live.includes(owner)) knownClients.delete(owner);
+      }
+    }
+  } catch { /* Retry a failed session update on the next command. */ }
 }
 
 const liveList = async () => (await chrome.storage.session.get(LIVE_SIDS))[LIVE_SIDS] || [];
@@ -540,7 +560,14 @@ const postMark = (tabId, msg) => chrome.tabs.sendMessage(tabId, msg).then((r) =>
 
 //
 
-async function syncMark(tabId, { act, sid, plan } = {}) {
+const lastObservationMark = new Map();
+chrome.tabs.onRemoved.addListener(id => lastObservationMark.delete(id));
+async function syncMark(tabId, { act, sid, plan, command } = {}) {
+  if (['network','eval','query','read_text','snapshot'].includes(command)) {
+    const last = lastObservationMark.get(tabId);
+    if (last?.sid === sid && Date.now() - last.time < 1000) return;
+    lastObservationMark.set(tabId, {sid,time:Date.now()});
+  }
   if (!tabId) return;
   const fastRun = fastTabWatches.get(tabId);
   if (fastRun && !fastRun.canceled && Date.now() < fastRun.deadline) return;
@@ -814,21 +841,13 @@ async function waitForReady(tabId, { hardCap = 12000, quiet = 300, expectNav = f
 
 //
 
-const NET_SCRIPT_ID = 'hc-net-hook';
-
-async function ensureNetHook() {
-  const existing = await chrome.scripting.getRegisteredContentScripts({ ids: [NET_SCRIPT_ID] }).catch(() => []);
-  if (existing.length) return false;
-  await chrome.scripting.registerContentScripts([{
-    id: NET_SCRIPT_ID,
-    matches: ['<all_urls>'],
-    js: ['net-hook.js'],
-    runAt: 'document_start',
-    world: 'MAIN',
-    allFrames: false,
-  }]);
-  return true; 
+// Remove the persisted all-site capture registration left by earlier installs.
+async function retireLegacyCapture() {
+  const ids = ['hc-net-hook'];
+  const existing = await chrome.scripting.getRegisteredContentScripts({ids});
+  if (existing.length) await chrome.scripting.unregisterContentScripts({ids});
 }
+void retireLegacyCapture().catch(error => console.warn('Legacy capture cleanup:', error.message));
 
 async function snapshotAll(tabId, p = {}) {
   const top = await toContent(tabId, { __hc: 'snapshot', ...p });
@@ -1638,7 +1657,7 @@ chrome.tabs.onUpdated.addListener((tabId, info) => {
 });
 
 const HANDLERS = {
-  async spaces(p, tabId, ctx) { return taskSpaces.command(p, ctx?.sid); },
+  async spaces(p, tabId, ctx) { return taskSpaces.command(p, ctx?.sid, tabId); },
   async fast_open(p, tabId) { return fastOpen(p, tabId); },
   async fast_snapshot(p, tabId) { return fastObserve(p, tabId, 'fast_snapshot'); },
   async fast_act(p, tabId) { return fastPerform(p, tabId); },
@@ -1965,68 +1984,8 @@ const HANDLERS = {
   },
 
   
-  async network(p, tabId) {
-    const id = await resolveTab(tabId);
-    const justRegistered = await ensureNetHook();
-    
-    await chrome.scripting.executeScript({ target: { tabId: id }, world: 'MAIN', files: ['net-hook.js'] }).catch(() => {});
-
-    
-    
-    
-    
-    let hasData = false;
-    try {
-      const [probe] = await chrome.scripting.executeScript({
-        target: { tabId: id }, world: 'MAIN',
-        func: () => (window.__hcNet || []).length,
-      });
-      hasData = (probe?.result || 0) > 0;
-    } catch {  }
-
-    if (p.reload || !hasData) {
-      await chrome.tabs.reload(id);
-      await waitForReady(id, { expectNav: true });
-      await sleep(p.settle || 2000); 
-    }
-
-    const [{ result }] = await chrome.scripting.executeScript({
-      target: { tabId: id },
-      world: 'MAIN',
-      func: (match, want, maxBody, index) => {
-        const all = window.__hcNet || [];
-        const hit = match ? all.filter((r) => (r.url || '').includes(match)) : all;
-        if (want) {
-          
-          
-          const matches = hit.filter((x) => (x.url || '').includes(want));
-          const r = matches[matches.length - 1 - (index || 0)];
-          return r
-            ? { one: true, url: r.url, status: r.status, total: matches.length, body: String(r.body || '').slice(0, maxBody) }
-            : { one: true, missing: true, total: matches.length };
-        }
-        
-        return {
-          list: hit.map((r) => ({ m: r.method, s: r.status, url: String(r.url).slice(0, 180), kb: Math.round((r.body || '').length / 1024) })),
-        };
-      },
-      args: [p.match || '', p.body || '', p.maxBody || 120000, p.index || 0],
-    });
-
-    if (!result) throw err('INTERNAL', 'Cannot read network records; the page may forbid script injection');
-    if (result.one) {
-      
-      
-      
-      if (result.missing) throw err('NO_MATCH', `No request number ${p.index || 0} matches "${p.body}" (${result.total} requests in total). Call without body first to see which endpoints exist.`);
-      return { untrusted: true, meta: `url="${result.url}"`, text: `${result.status} ${result.url}\n\n${result.body}` };
-    }
-    const rows = result.list;
-    if (!rows.length) return { text: 'No network requests recorded on this page. Add reload:true to refresh and try again.' };
-    return {
-      text: `${rows.length} requests (with response body sizes). Use body:"<url fragment>" to fetch one full response:\n\n`
-        + rows.map((r) => `${String(r.s).padEnd(4)} ${String(r.m).padEnd(5)} ${String(r.kb).padStart(4)}KB  ${r.url}`).join('\n'),
-    };
+  async network(p, tabId, ctx) {
+    return networkReader.read(await resolveTab(tabId), p, ctx.sid);
   },
 
   

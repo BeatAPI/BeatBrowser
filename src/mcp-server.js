@@ -47,15 +47,15 @@ const EXPECT = {
 const TOOLS = [
   {
     name: 'spaces',
-    description: 'BeatBrowser-owned background task window. Open creates a minimized Chrome window using existing logins; pass its tabId on all browser calls. No Ego app is required. User focus pauses control. Handoff alone brings the window forward; resume requires explicit user instruction. Finish releases control and keeps evidence tabs. After reconnect, list spaces to restore routing. Recovered tasks remain paused; claim with userConfirmed:true can connect a new agent session after explicit user instruction, then inspect before resuming.',
+    description: 'BeatBrowser-owned background task window. Open creates a minimized Chrome window using existing logins; pass its tabId on all browser calls. No Ego app is required. User focus pauses control. Before returning a completed task call finish; for outstanding user input report needsConfirmation:true. Handoff alone brings the window forward; resume requires explicit user instruction. Finish releases control and keeps evidence tabs for 10 minutes. Finished/stopped tasks then auto-clear; interrupted/expired/recovered spaces auto-clear after 30 minutes of inactivity (empty cards after 10 minutes); handed-over, user and moved pages stay open. Non-running or idle (>3 min) background agent tabs are discarded to free memory. For multi-site checks, prefer reusing 1-2 tabs sequentially instead of opening many heavy pages in parallel (global cap: 10 active agent pages across spaces). After reconnect, list spaces to restore routing. Recovered tasks remain paused; claim with userConfirmed:true can connect a new agent session after explicit user instruction, then inspect before resuming.',
     inputSchema: {type:'object', properties:{
-      action:{type:'string', enum:['profiles','open','list','claim','status','pages','new-page','adopt','release-page','close-page','events','report','notifications','handoff','resume','stop','finish']},
+      action:{type:'string', enum:['profiles','open','list','claim','status','pages','new-page','adopt','release-page','close-page','events','report','notifications','handoff','resume','stop','finish','finish-if-running']},
       profileId:{type:'string',description:'Connected extension profile ID returned by profiles. Required to open, list or claim spaces when multiple profiles are connected.'},
       spaceId:{type:'string'}, url:{type:'string'}, label:{type:'string'},
       leaseMs:{type:'number'}, userConfirmed:{type:'boolean'},
       pageLabel:{type:'string',description:'Stable name within a space; main is created automatically.'},
       tabId:TAB,
-      keep:{anyOf:[{type:'string',enum:['all']},{type:'array',items:{type:'string'}}],description:'Finish retention policy. Default all. User, popup and moved pages are always protected.'},
+      keep:{anyOf:[{type:'string',enum:['all']},{type:'array',items:{type:'string'}}],description:'Pages to retain during the 10-minute review period after finish. Default all. Handoff or release a page to keep it beyond automatic cleanup. User, popup and moved pages are always protected.'},
       after:{type:'number',description:'Read lifecycle events after this sequence.'},
       notifications:{type:'boolean',description:'Opt in to system progress and review notifications for this space.'},
       reportIntervalMs:{type:'number',description:'Minimum interval for changed progress reports; 1-60 minutes, default 5.'},
@@ -210,7 +210,8 @@ const TOOLS = [
       'Each agent session has its OWN controlled tab; omitting tabId uses this session\'s. ' +
       'Selecting a tab another session operates warns, not blocks. ' +
       'With 2+ work-lines (a subagent, two accounts) pass tabId explicitly on EVERY call — the implicit slot ' +
-      'is shared with subagents and a sibling can move it. Label each tab; recover the mapping via action:"list".',
+      'is shared with subagents and a sibling can move it. Label each tab; recover the mapping via action:"list". ' +
+      'For multi-site checks, prefer reusing 1-2 tabs sequentially with navigate rather than opening many heavy pages in parallel.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -240,18 +241,16 @@ const TOOLS = [
   {
     name: 'network',
     description:
-      'START HERE when you need DATA rather than an action. Lists the XHR/fetch calls the page made, then returns ' +
-      'one response body via `body:"<url fragment>"`. Real field names, real numbers, paging as a parameter. ' +
-      'Add reload:true if nothing was captured yet. Never guess an endpoint name from memory — list first, ' +
-      'pick by response size. One page\'s API messy? Another page on the same site often exposes the same data cleanly.',
+      'Read fetch/XHR request timings from the selected tab. With body, sample only future matching text responses for up to one minute. ' +
+      'Use the page once or request an explicit reload for load-time traffic. An empty result never reloads the page.',
     inputSchema: {
       type: 'object',
       properties: {
         match: { type: 'string', description: 'Only list requests whose URL contains this.' },
-        body: { type: 'string', description: 'Return the full response body of the latest request matching this URL fragment.' },
+        body: { type: 'string', description: 'Arm a bounded sample for this URL fragment, or read a previously sampled response.' },
         index: { type: 'number', description: 'With `body`: which match, counting back from the newest. 0 = latest (default), 1 = one before it. Paged endpoints differ only by a cursor, so walk this to collect every batch.' },
         reload: { type: 'boolean', description: 'Reload the page first to capture requests made during load.' },
-        maxBody: { type: 'number', description: 'Truncate the body at this many chars. Default 120000.' },
+        maxBody: { type: 'number', description: 'Maximum sample length, capped at 120000 (bytes for fetch, UTF-16 units for XHR).' },
         tabId: TAB,
       },
     },
@@ -502,7 +501,7 @@ Use this toolkit when the task needs the Chrome profile where BeatBrowser is loa
 Other connected browser integrations may also use existing logins; keep this task on
 one controller and reuse its explicit tabId and reviewed local site notes.
 
-BACKGROUND TASKS. For a new isolated task, use \`spaces\` open, then pass both spaceId and the returned tabId on every page call. Use new-page for additional named pages. Use report with needsConfirmation:true to pause without foregrounding. Never resume without explicit user instruction. Existing-tab tasks can continue using the original tools.
+BACKGROUND TASKS. For a new isolated task, use \`spaces\` open, then pass both spaceId and the returned tabId on every page call. Use new-page for additional named pages. Use report with needsConfirmation:true to pause without foregrounding. Never resume without explicit user instruction. Finish completed spaces before returning the final result. Existing-tab tasks can continue using the original tools.
 
 LEARNINGS FIRST. Before acting on a site, call \`learnings\` with its domain — past sessions
 may have mapped its APIs, walls and pitfalls (some as runnable \`\`\`act playbooks).
@@ -512,7 +511,8 @@ BATCH BY DEFAULT. Most wall-clock is the model turns BETWEEN commands. Can you p
 steps? Send ONE \`act\`; its repeat/if/assert blocks cover pagination, optional banners and guards.
 
 TAB DISCIPLINE. Opening a tab? Pass label:"<work-line>" and repeat the returned tabId in your
-reply — it must survive context compaction. With 2+ work-lines (a subagent, two accounts)
+reply — it must survive context compaction. Prefer reusing 1-2 tabs sequentially for multi-site
+checks rather than opening many heavy pages in parallel. With 2+ work-lines (a subagent, two accounts)
 pass tabId on EVERY call — the implicit slot is SHARED with subagents and any of them can
 move it. Lost track? tabs(action:"list").
 
@@ -557,7 +557,7 @@ export function getToolList({ fastAgentEnabled = false } = {}) {
 export async function startMcpServer({ client = 'unknown', fastAgentEnabled,
   fastSettings = createFastSettings() } = {}) {
   const runtime = () => fastSettings.runtime(process.env.BEAT_BROWSER_FAST_AGENT === '0' ? false : fastAgentEnabled);
-  const bridge = new BridgeClient({ client });
+  const bridge = new BridgeClient({ client, managed:true });
   const server = new Server(
     { name: 'beat-browser', version: VERSION },
     { capabilities: { tools: { listChanged: true } }, instructions: STRATEGY }
@@ -574,10 +574,18 @@ export async function startMcpServer({ client = 'unknown', fastAgentEnabled,
       void server.sendToolListChanged().catch(() => {});
     }
   });
+  // Stdio hosts can keep the server alive after a task. Their executor must
+  // signal its task boundary. A clean end of input also releases the session.
+  const hostPid = process.ppid;
+  let ended = false;
+  let activeCalls = 0;
+  const endInput = () => { ended = true; void server.close(); };
+  process.stdin.once('end', endInput);
   server.onclose = () => {
+    process.stdin.removeListener('end', endInput);
     fs.unwatchFile(fastSettings.filename);
     for (const controller of runningFastTasks) controller.abort();
-    bridge.close();
+    bridge.close({completed:ended && process.ppid === hostPid && hostPid > 1 && !activeCalls && !bridge.waiting.size && !/remote/i.test(bridge.client)});
   };
 
   
@@ -593,6 +601,11 @@ export async function startMcpServer({ client = 'unknown', fastAgentEnabled,
   };
 
   server.setRequestHandler(CallToolRequestSchema, async (req, extra) => {
+    activeCalls++;
+    try { return await handleTool(req, extra); }
+    finally { activeCalls--; }
+  });
+  async function handleTool(req, extra) {
     const { name, arguments: args = {} } = req.params;
     // Dispatch before manual identification/connect. Disabled, invalid and dry-run
     // tasks must not touch Chrome or perform inference.
@@ -726,7 +739,7 @@ export async function startMcpServer({ client = 'unknown', fastAgentEnabled,
     } catch (e) {
       return { content: [{ type: 'text', text: hint(e) + mismatchNote() }], isError: true };
     }
-  });
+  }
 
   
   

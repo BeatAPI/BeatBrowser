@@ -1,0 +1,40 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import {once} from 'node:events';
+import {fileURLToPath} from 'node:url';
+import {randomUUID} from 'node:crypto';
+import WebSocket from 'ws';
+import {Client} from '@modelcontextprotocol/sdk/client/index.js';
+import {StdioClientTransport} from '@modelcontextprotocol/sdk/client/stdio.js';
+import {startBridge} from '../src/bridge.js';
+import {VERSION} from '../src/lib/version.js';
+
+test('real stdio shutdown delivers the completion event to the original extension', {timeout:12000}, async t => {
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'beat-mcp-completion-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const bridge=startBridge({port:0,writeInfo:false,auditFn:()=>{}});
+  await bridge.ready;t.after(()=>bridge.close());
+  const port=bridge.wss.address().port;
+  const home=path.join(dir,'.beat-browser');fs.mkdirSync(home,{mode:0o700});
+  fs.writeFileSync(path.join(home,'bridge.json'),JSON.stringify({port,token:bridge.token,version:VERSION,pid:process.pid}));
+  const ext=new WebSocket('ws://127.0.0.1:'+port,{headers:{origin:'chrome-extension://completion-fixture'}});
+  await once(ext,'open');t.after(()=>ext.terminate());
+  const welcome=once(ext,'message');
+  ext.send(JSON.stringify({type:'hello',role:'extension',version:VERSION,instanceId:'test'}));await welcome;
+  const spaceId=randomUUID();
+  const ended=new Promise(resolve=>ext.on('message',raw=>{
+    const msg=JSON.parse(raw);
+    if(msg.type==='cmd' && msg.cmd==='spaces')ext.send(JSON.stringify({type:'res',id:msg.id,__k:msg.__k,ok:true,data:{spaceId,state:'running',pages:[{tabId:1}]}}));
+    if(msg.event==='owner-ended' && msg.spaceIds?.includes(spaceId))resolve(msg);
+  }));
+  const client=new Client({name:'test',version:'1'});
+  const transport=new StdioClientTransport({command:process.execPath,args:[fileURLToPath(new URL('../src/cli.js',import.meta.url)),'mcp'],env:{HOME:dir,USERPROFILE:dir},stderr:'pipe'});
+  await client.connect(transport);t.after(()=>client.close());
+  const result=await client.callTool({name:'spaces',arguments:{action:'open',url:'https://example.test'}});
+  assert.equal(result.isError,undefined);
+  await client.close();
+  assert.equal((await ended).completed,true);
+});

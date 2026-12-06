@@ -25,7 +25,7 @@ for(const file of ['background.js','offscreen.js']){
  fs.writeFileSync(p,s);
 }
 let writeRequests=0;
-const fixture=http.createServer((req,res)=>{if(req.url==='/test-write'){writeRequests++;res.statusCode=202;res.end('accepted');return;}if(req.url==='/fixture.bin'){res.setHeader('Content-Type','application/octet-stream');res.end(Buffer.from('BeatBrowser binary fixture'));return;}res.setHeader('Content-Type','text/html');res.end(`<!doctype html><title>${req.url==='/human'?'Human workspace':'Agent fixture'}</title><h1>BeatBrowser fixture</h1><input id="input"><input id="file" type="file"><button id="button" onclick="document.querySelector('#output').textContent=document.querySelector('#input').value">Apply</button><button id="silent" onclick="fetch('/test-write',{method:'POST'})">Signal</button><output id="output"></output><script>window.framesRendered=0;function frame(){framesRendered++;requestAnimationFrame(frame)}requestAnimationFrame(frame)</script>`);});
+const fixture=http.createServer((req,res)=>{if(req.url==='/sample.json'){res.setHeader('Content-Type','application/json');res.end(JSON.stringify({fixture:'scoped-network'}));return;}if(req.url==='/test-write'){writeRequests++;res.statusCode=202;res.end('accepted');return;}if(req.url==='/fixture.bin'){res.setHeader('Content-Type','application/octet-stream');res.end(Buffer.from('BeatBrowser binary fixture'));return;}res.setHeader('Content-Type','text/html');res.end(`<!doctype html><title>${req.url==='/human'?'Human workspace':'Agent fixture'}</title><h1>BeatBrowser fixture</h1><input id="input"><input id="file" type="file"><button id="button" onclick="document.querySelector('#output').textContent=document.querySelector('#input').value">Apply</button><button id="silent" onclick="fetch('/test-write',{method:'POST'})">Signal</button><output id="output"></output><script>window.framesRendered=0;function frame(){framesRendered++;requestAnimationFrame(frame)}requestAnimationFrame(frame)</script>`);});
 fixture.listen(0,'127.0.0.1');await once(fixture,'listening');const base=`http://127.0.0.1:${fixture.address().port}`;
 const headless=process.env.BEAT_TEST_HEADED!=='1';
 const browser=spawn(binary,browserTestArgs({temporaryDirectory:tmp,extensionDirectory:ext,url:`${base}/human`,headless}),{stdio:['ignore','ignore','pipe']});
@@ -67,6 +67,15 @@ try {
  assert.equal(fs.readFileSync(fetchedPath,'utf8'),'BeatBrowser binary fixture');
  const receipt=await call('click',{...scope,selector:'#silent'});
  assert.equal(writeRequests,1);assert.match(receipt.text,/Requests observed/);
+ // Network reads never reload implicitly, and sampling stays in this document.
+ const humanTab = human.tabs.find(t=>t.active).id;
+ await call('network',{...scope});
+ await call('network',{...scope,body:'/sample.json'});
+ await call('eval',{...scope,expr:"fetch('/sample.json').then(r=>r.text())"});
+ const sample=await call('network',{...scope,body:'/sample.json'});
+ assert.match(sample.text,/scoped-network/);
+ assert.equal(JSON.parse((await call('eval',{tabId:humanTab,expr:"Boolean(window.__beatBrowserCapture)"})).text),false);
+ await new Promise(r=>setTimeout(r,1200));
  const first=await frames();await new Promise(r=>setTimeout(r,6500));const second=await frames();assert(second.frames>first.frames,'Background animation must continue beyond the old 5s detach interval');
  const after=await call('__spaces_test_state');const same=after.find(w=>w.id===human.id);const agent=after.find(w=>w.id===s.windowId);
  assert.equal(same.tabs.find(t=>t.active).id,human.tabs.find(t=>t.active).id);
@@ -85,6 +94,8 @@ try {
  assert.match(secondResult.text,/second-page-success/);
  await call('spaces',{action:'report',spaceId:s.spaceId,message:'Both test pages completed.',needsConfirmation:true});
  await assert.rejects(call('type',{...scope,selector:'#input',text:'must-not-run-before-review'}),/user/);
+ const cleared=await call('eval',{tabId:humanTab,expr:"Boolean(window.__beatBrowserCapture)"});
+ assert.equal(JSON.parse(cleared.text),false);
  const popup=await checkSpacesPopup({profileDirectory:path.join(tmp,'profile'),url:(await call('__spaces_test_popup_url')).url,output:path.join(root,'screenshots-local/taskspaces-popup.png')});
  assert.equal((await call('spaces',{action:'status',spaceId:s.spaceId})).state,'running');
  await call('spaces',{action:'report',spaceId:s.spaceId,message:'Both test pages completed.',needsConfirmation:true});

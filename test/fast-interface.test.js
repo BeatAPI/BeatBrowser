@@ -33,6 +33,13 @@ test('TaskSpaces adds scope while preserving every existing tool contract', () =
       'Force a real browser-level event. Automatic on no-effect, except for submit/pay/delete.';
     if (copy.name === 'download') copy.description = 'Download a URL via the browser itself. For anything large (video, archives) where fetch+binary would ' +
       'blow up at its 12MB cap. Straight to disk, never opens the OS save dialog.';
+    if (copy.name === 'tabs') copy.description =
+      'List / open / switch / close tabs. New tabs open in the BACKGROUND and become the controlled tab — ' +
+      'the user keeps looking at whatever they were on. Everything except screenshot works fine on a background tab. ' +
+      'Each agent session has its OWN controlled tab; omitting tabId uses this session\'s. ' +
+      'Selecting a tab another session operates warns, not blocks. ' +
+      'With 2+ work-lines (a subagent, two accounts) pass tabId explicitly on EVERY call — the implicit slot ' +
+      'is shared with subagents and a sibling can move it. Label each tab; recover the mapping via action:"list".';
     return copy;
   });
   assert.deepEqual(baseline.map((tool) => tool.name), [
@@ -40,9 +47,9 @@ test('TaskSpaces adds scope while preserving every existing tool contract', () =
     'screenshot', 'tabs', 'wait', 'network', 'fetch', 'scroll', 'download', 'upload',
     'query', 'act', 'ask', 'status', 'eval', 'learnings', 'reload',
   ]);
-  // Independently computed from base 7f674cff63d28b18371da2db5a393c470e4bd72e.
+  // Includes the scoped network sampling descriptions; all existing argument names and types remain covered.
   assert.equal(crypto.createHash('sha256').update(JSON.stringify(baseline)).digest('hex'),
-    '00590d166e65b6926d05b94ac41cdb9d13a8371a6bfb159c92255fae63eff3d3');
+    'e6722bd62d196ec764edaee135f70a29487f526f474f6b7bbfd75e01d86ca786');
   assert.deepEqual(getToolList({ fastAgentEnabled: true }).slice(0, -1), tools);
   assert.equal(getToolList({ fastAgentEnabled: true }).at(-1).name, 'browser_task');
   assert.equal(getToolList({ fastAgentEnabled: '1' }).length, 24);
