@@ -104,7 +104,7 @@ the last owner connection closes. An unexpected disconnect preserves recovery.
 One-shot CLI calls do not end a multi-command task. The extension retains up to 32 short local history receipts for empty expired, interrupted or recovered tasks. Tasks with missing pages remain available for recovery.
 
 Persistent MCP hosts should send `finish-if-running` on task completion, or
-`report` with `needsConfirmation:true` when waiting for a person. Codex can run
+`report` with `needsConfirmation:true` when waiting for a person. On macOS and Linux the installer adds the Codex completion hooks without replacing other entries. Codex may ask to trust the hook. For a manual installation run
 `node /absolute/path/to/scripts/codex-task-finish.mjs` for PostToolUse (matcher
 `mcp__beat[-_]browser__spaces`), Stop and Interrupt. The hook tracks only
 confirmed lifecycle receipts for its own turn. On Stop it asks the same agent to

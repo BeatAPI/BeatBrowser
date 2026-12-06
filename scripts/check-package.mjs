@@ -72,6 +72,8 @@ try {
   fs.writeFileSync(path.join(fakeHome, '.claude.json'), '{"mcpServers":{}}\n');
   fs.mkdirSync(path.join(fakeHome, '.codex'));
   fs.writeFileSync(path.join(fakeHome, '.codex', 'config.toml'), '# Synthetic package check\n');
+  const hookFile = path.join(fakeHome,'.codex','hooks.json');
+  fs.writeFileSync(hookFile,JSON.stringify({hooks:{Stop:[{hooks:[{type:'command',command:'preserved'}]}]}}));
   const workbuddyDirectory = path.join(fakeHome, '.workbuddy');
   fs.mkdirSync(workbuddyDirectory);
   const workbuddyFile = path.join(workbuddyDirectory, 'mcp.json');
@@ -83,7 +85,16 @@ try {
   run(process.execPath, [cli, 'install', '--dry-run']);
   assert.equal(fs.readFileSync(path.join(fakeHome, '.claude.json'), 'utf8'), '{"mcpServers":{}}\n');
   assert.equal(fs.readFileSync(workbuddyFile, 'utf8'), workbuddySource, 'WorkBuddy dry-run must not write');
+  assert.equal(JSON.parse(fs.readFileSync(hookFile)).hooks.Stop.length,1);
   run(process.execPath, [cli, 'install']);
+  if (process.platform !== 'win32') {
+    const hooks = JSON.parse(fs.readFileSync(hookFile)).hooks;
+    assert.equal(hooks.Stop[0].hooks[0].command,'preserved');
+    assert.equal(hooks.Stop.length,2);
+    assert.equal(hooks.PostToolUse[0].matcher,'^mcp__beat[-_]browser__spaces$');
+    run(process.execPath, [cli,'install','--only','codex']);
+    assert.deepEqual(JSON.parse(fs.readFileSync(hookFile)).hooks,hooks);
+  }
   const launch = JSON.parse(fs.readFileSync(path.join(fakeHome, '.claude.json'))).mcpServers['beat-browser'];
   assert.equal(fs.realpathSync(launch.args[0]), fs.realpathSync(cli), 'MCP launcher must share the stable installed extension path');
   assert.ok(!launch.args.includes('npx'));

@@ -168,8 +168,42 @@ export async function install({ yes = true, only = null } = {}) {
     if (ok) console.log(`\n${ok} agent(s) configured. Restart them once so they load the new MCP server.`);
   }
 
+  const codex = found.find(agent => agent.client === 'codex');
+  if (codex && yes && alreadyConfigured(codex)) {
+    installTaskHooks(path.join(path.dirname(codex.file), 'hooks.json'));
+  }
   printExtensionStep();
   console.log(`\nDone. If it helps you, a star is appreciated: ${REPO}\n`);
+}
+
+function installTaskHooks(file) {
+  // Codex runs hook commands through the host shell; quote both POSIX paths.
+  if (WIN) return;
+  const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
+  const command = [nodeBin(), path.join(ROOT,'scripts','codex-task-finish.mjs')].map(quote).join(' ');
+  const original = fs.existsSync(file) ? fs.readFileSync(file,'utf8') : null;
+  const config = original ? JSON.parse(original) : {};
+  config.hooks ||= {};
+  let changed = false;
+  for (const event of ['PostToolUse','Stop','Interrupt']) {
+    const groups = config.hooks[event] ||= [];
+    if (groups.some(group => group.hooks?.some(hook => hook.command === command))) continue;
+    const group = {hooks:[{type:'command',command,timeout:5}]};
+    if (event === 'PostToolUse') group.matcher = '^mcp__beat[-_]browser__spaces$';
+    groups.push(group);
+    changed = true;
+  }
+  if (!changed) return;
+  if (original !== null) fs.copyFileSync(file, file + '.bak-' + Date.now());
+  const staged = file + '.beat-browser-' + process.pid;
+  try {
+    fs.writeFileSync(staged,JSON.stringify(config,null,2) + '\n',{mode:0o600,flag:'wx'});
+    if ((fs.existsSync(file) ? fs.readFileSync(file,'utf8') : null) !== original) {
+      throw new Error('Codex hooks changed during installation. Run install again.');
+    }
+    fs.renameSync(staged,file);
+  } finally { fs.rmSync(staged,{force:true}); }
+  console.log('  Codex task completion hooks configured. Review them in Codex if prompted.');
 }
 
 function printExtensionStep() {
