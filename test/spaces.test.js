@@ -658,3 +658,14 @@ test('global agent page cap blocks new spaces/pages across sessions until pages 
   const s3 = await spaces.command({ action: 'open', url: 'https://example.test/3' }, 'owner-3');
   assert.equal(s3.state, 'running');
 });
+
+test('bridge loss releases control without starting a cleanup timer', async () => {
+  const h = setup();
+  await open(h);
+  await h.spaces.bridgeLost();
+  const [space] = await sweep(h);
+  assert.equal(space.pauseReason, 'bridge-disconnected');
+  assert.equal(space.autoCloseAt, null);
+  assert.equal(h.held.size, 0);
+  assert(h.tabs.has(8));
+});

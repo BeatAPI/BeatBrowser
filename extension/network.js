@@ -129,7 +129,9 @@ export function createNetworkReader(chrome, cdp, waitForReady) {
       void inject(tabId, scope.reloadArgs).catch(() => {});
     }
   });
-  return { release, disconnect(sid) {
+  return { release, releaseAll() {
+    for (const id of scopes.keys()) void release(id);
+  }, disconnect(sid) {
     for (const [id, scope] of scopes) if (scope.sid === sid) void release(id);
   }, async read(tabId, p, sid) {
     let scope = scopes.get(tabId);

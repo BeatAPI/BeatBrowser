@@ -174,7 +174,7 @@ export function startBridge({ port = DEFAULT_PORT, token = newToken(), writeInfo
             const finished = [], interrupted = [];
             for (const [id, owner] of spaceOwners) {
               if (owner.extension === e && owner.sid === ws.sid) {
-                (completed && owner.agent === ws ? finished : interrupted).push(id);
+                (completed && owner.ownerConnId === ws.connId ? finished : interrupted).push(id);
                 spaceOwners.delete(id);
               }
             }
@@ -465,13 +465,13 @@ export function startBridge({ port = DEFAULT_PORT, token = newToken(), writeInfo
       audit({ ev: 'res', id: key, cmd: p.cmd, ok: msg.ok, ms: Date.now() - p.startedAt, error: msg.error?.code,
         bytes: msg.ok ? JSON.stringify(msg.data ?? '').length : undefined });
       if (p.cmd === 'spaces' && ['open','claim'].includes(p.action) && msg.ok && msg.data?.spaceId) {
-        spaceOwners.set(msg.data.spaceId, {agent:p.agent,sid:p.agent.sid,extension:ws,tabIds:new Set(msg.data.pages?.map(page=>page.tabId) || [msg.data.tabId])});
+        spaceOwners.set(msg.data.spaceId, {ownerConnId:p.agent.connId,sid:p.agent.sid,extension:ws,tabIds:new Set(msg.data.pages?.map(page=>page.tabId) || [msg.data.tabId])});
       }
       if(p.cmd==='spaces' && p.action==='list' && msg.ok && Array.isArray(msg.data?.spaces)) {
         for(const space of msg.data.spaces) if(space.owned!==false && !['finished','stopped'].includes(space.state) && Array.isArray(space.pages)) {
           const existing=spaceOwners.get(space.spaceId);
           if(!existing || (existing.sid===p.agent.sid && existing.extension===ws)) {
-            spaceOwners.set(space.spaceId,{agent:existing?.agent || p.agent,sid:p.agent.sid,extension:ws,tabIds:new Set(space.pages.map(page=>page.tabId))});
+            spaceOwners.set(space.spaceId,{ownerConnId:existing?.ownerConnId ?? p.agent.connId,sid:p.agent.sid,extension:ws,tabIds:new Set(space.pages.map(page=>page.tabId))});
           }
         }
       }

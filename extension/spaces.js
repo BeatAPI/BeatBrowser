@@ -501,5 +501,16 @@ export function createSpaces(chrome, cdp, { releaseCapture = () => {}, now = Dat
       }
     });
   }
-  return { command, guard, contains, humanCommand, ownerEnded };
+  function bridgeLost() {
+    return serial(async () => {
+      const spaces = await read();
+      for (const s of Object.values(spaces)) {
+        if (s.state === 'running') {
+          s.recovered = true;
+          await pause(s, 'interrupted', spaces, 'bridge-disconnected');
+        }
+      }
+    });
+  }
+  return { command, guard, contains, humanCommand, ownerEnded, bridgeLost };
 }

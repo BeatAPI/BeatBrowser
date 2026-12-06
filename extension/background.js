@@ -251,7 +251,19 @@ function stopDirectPing() {
 
 let bridgeMismatch = '';   
 
+let bridgeWasOnline = false;
+let connectionGeneration = 0;
 function setBadge(on) {
+  if (on !== bridgeWasOnline) {
+    bridgeWasOnline = on;
+    const generation = ++connectionGeneration;
+    if (!on) void connected().then(async online => {
+      if (!online && generation === connectionGeneration) {
+        networkReader.releaseAll();
+        await taskSpaces.bridgeLost();
+      }
+    }).catch(() => {});
+  }
   if (on && bridgeMismatch) {
     chrome.action.setBadgeText({ text: '!' });
     chrome.action.setBadgeBackgroundColor({ color: '#f59e0b' });
