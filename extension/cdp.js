@@ -7,6 +7,18 @@
 
 const L2_IDLE_MS = 5000;
 const PROTOCOL = '1.3';
+const CDP_CONTROL_TIMEOUT_MS = 8000;
+const CDP_DETACH_TIMEOUT_MS = 4000;
+
+function withTimeout(promise, ms, message, code = 'L2_BUSY') {
+  let timer;
+  return Promise.race([
+    Promise.resolve().then(() => promise),
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new L2Unavailable(message, code)), ms);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
 
 // tabId -> { timer, ready }
 const sessions = new Map();
@@ -49,8 +61,14 @@ async function ensureAttached(tabId) {
   }
 
   try {
-    await chrome.debugger.attach({ tabId }, PROTOCOL);
+    await withTimeout(
+      chrome.debugger.attach({ tabId }, PROTOCOL),
+      CDP_CONTROL_TIMEOUT_MS,
+      'Timed out attaching Chrome debugger to tab.',
+      'L2_BUSY',
+    );
   } catch (e) {
+    if (e instanceof L2Unavailable) throw e;
     const m = String(e?.message || e);
     
     
@@ -79,11 +97,19 @@ async function ensureAttached(tabId) {
   
   
   
-  await send(tabId, 'Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
+  await withTimeout(
+    send(tabId, 'Emulation.setFocusEmulationEnabled', { enabled: true }),
+    CDP_CONTROL_TIMEOUT_MS,
+    'Timed out enabling focus emulation.',
+  ).catch(() => {});
 
   
   
-  await send(tabId, 'Page.enable').catch(() => {});
+  await withTimeout(
+    send(tabId, 'Page.enable'),
+    CDP_CONTROL_TIMEOUT_MS,
+    'Timed out enabling Page domain.',
+  ).catch(() => {});
   touch(tabId);
 }
 
@@ -96,7 +122,12 @@ function touch(tabId) {
 
 export async function retainBackground(tabId) {
   await ensureAttached(tabId);
-  await send(tabId, 'Emulation.setFocusEmulationEnabled', { enabled: true });
+  await withTimeout(
+    send(tabId, 'Emulation.setFocusEmulationEnabled', { enabled: true }),
+    CDP_CONTROL_TIMEOUT_MS,
+    'Timed out enabling background focus emulation.',
+    'L2_BUSY',
+  );
   backgroundTabs.add(tabId);
   touch(tabId);
 }
@@ -111,7 +142,12 @@ export async function detach(tabId) {
   sessions.delete(tabId);
   dialogs.delete(tabId);
   try {
-    await chrome.debugger.detach({ tabId });
+    await withTimeout(
+      chrome.debugger.detach({ tabId }),
+      CDP_DETACH_TIMEOUT_MS,
+      'Timed out detaching Chrome debugger.',
+      'L2_BUSY',
+    );
   } catch {
     
   }
@@ -134,12 +170,20 @@ export async function reapAll() {
 
 async function reap(pick) {
   try {
-    const targets = await chrome.debugger.getTargets();
-    for (const t of targets) {
-      if (t.attached && t.tabId != null && pick(t.tabId)) {
-        await chrome.debugger.detach({ tabId: t.tabId }).catch(() => {});
-      }
-    }
+    const targets = await withTimeout(
+      chrome.debugger.getTargets(),
+      CDP_CONTROL_TIMEOUT_MS,
+      'Timed out reading Chrome debugger targets.',
+    );
+    await Promise.allSettled(
+      targets
+        .filter(t => t.attached && t.tabId != null && pick(t.tabId))
+        .map(t => withTimeout(
+          chrome.debugger.detach({ tabId: t.tabId }),
+          CDP_DETACH_TIMEOUT_MS,
+          'Timed out detaching orphan debugger.',
+        ).catch(() => {})),
+    );
   } catch {
     
   }

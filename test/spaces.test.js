@@ -669,3 +669,352 @@ test('bridge loss releases control without starting a cleanup timer', async () =
   assert.equal(h.held.size, 0);
   assert(h.tabs.has(8));
 });
+
+function setupMulti({ opTimeoutMs = 60, releaseTimeoutMs = 40, storeTimeoutMs = 60 } = {}) {
+  let data = {}, local = {}, time = 1000, nextWindow = 10, nextTab = 100, nextId = 1;
+  let targetEpoch = 0;
+  const groups = new Map();
+  const calls = [];
+  const held = new Set();
+  const tabs = new Map();
+  const windows = new Map();
+  const listeners = {};
+  const activeAlarms = new Map();
+
+  const chrome = {
+    debugger: {
+      getTargets: async () => [...tabs.values()].map(t => ({ id: `target-${targetEpoch}-${t.id}`, tabId: t.id, type: 'page' })),
+    },
+    storage: {
+      session: {
+        get: async () => structuredClone(data),
+        set: async x => { data = structuredClone({ ...data, ...x }); },
+      },
+      local: {
+        get: async () => structuredClone(local),
+        set: async x => { local = structuredClone({ ...local, ...x }); },
+      },
+    },
+    tabGroups: {
+      query: async () => [...groups.values()],
+      get: async id => groups.get(id),
+      update: async (id, p) => Object.assign(groups.get(id), p),
+    },
+    windows: {
+      get: async id => ({ ...(windows.get(id) || { id, state: 'minimized', focused: false }) }),
+      create: async p => {
+        const winId = nextWindow++;
+        const tabId = nextTab++;
+        calls.push(['create', winId, tabId, p]);
+        windows.set(winId, { id: winId, state: 'minimized', focused: false });
+        tabs.set(tabId, { id: tabId, windowId: winId, url: p.url });
+        return { id: winId, tabs: [{ id: tabId }] };
+      },
+      update: async (id, p) => {
+        calls.push(['window', id, p]);
+        const win = windows.get(id) || { id, state: 'minimized', focused: false };
+        Object.assign(win, p);
+        if (p.state === 'minimized') win.focused = false;
+        windows.set(id, win);
+      },
+      onFocusChanged: { addListener: fn => { listeners.focus = fn; } },
+    },
+    tabs: {
+      ungroup: async id => { calls.push(['ungroup', id]); if (tabs.get(id)) tabs.get(id).groupId = -1; },
+      get: async id => tabs.get(id),
+      update: async (id, p) => { calls.push(['tab-update', id, p]); Object.assign(tabs.get(id), p); },
+      create: async p => {
+        const tab = { id: nextTab++, windowId: p.windowId, url: p.url };
+        calls.push(['tab-create', tab.id, p]);
+        tabs.set(tab.id, tab);
+        return tab;
+      },
+      remove: async id => { calls.push(['tab-remove', id]); tabs.delete(id); },
+      query: async p => [...tabs.values()].filter(t => p.windowId === undefined || t.windowId === p.windowId),
+      onCreated: { addListener: fn => { listeners.created = fn; } },
+      onRemoved: { addListener: fn => { listeners.remove = fn; } },
+      onUpdated: { addListener: fn => { listeners.updated = fn; } },
+    },
+    notifications: { create: async (id, p) => { calls.push(['notification', id, p]); } },
+    alarms: {
+      get: async name => activeAlarms.get(name) || null,
+      create(name, options) {
+        calls.push(['alarm', name, options]);
+        activeAlarms.set(name, { name, ...options });
+      },
+      onAlarm: { addListener: fn => { listeners.alarm = fn; } },
+    },
+  };
+
+  let releaseCapture = async () => {};
+  const cdp = {
+    retainBackground: async id => { held.add(id); },
+    releaseBackground: async id => { held.delete(id); calls.push(['release', id]); },
+    backgroundHeld: id => held.has(id),
+  };
+  const make = () => createSpaces(chrome, cdp, {
+    releaseCapture: id => releaseCapture(id),
+    now: () => time,
+    uuid: () => `space-${nextId++}`,
+    opTimeoutMs,
+    releaseTimeoutMs,
+    storeTimeoutMs,
+  });
+  const spaces = make();
+  return {
+    spaces, calls, held, tabs, windows, listeners, activeAlarms, chrome, cdp,
+    setReleaseCapture: fn => { releaseCapture = fn; },
+    advance: ms => { time += ms; },
+    setTime: ms => { time = ms; },
+    now: () => time,
+    local: () => local,
+    reload: () => { data = {}; held.clear(); return make(); },
+    restart: () => { targetEpoch++; data = {}; held.clear(); return make(); },
+  };
+}
+
+test('hanging open or retainBackground in one space does not block another space open, list, or guard', async () => {
+  const h = setupMulti({ opTimeoutMs: 80, releaseTimeoutMs: 40 });
+  const never = () => new Promise(() => {});
+
+  // First create a healthy space B so we can test concurrent guard while A hangs.
+  const b = await h.spaces.command({ action: 'open', url: 'https://example.test/b', label: 'bot-b' }, 'bot-b');
+  assert.equal(b.state, 'running');
+
+  // Make retainBackground hang specifically for the next tab opened by bot-a.
+  const baseRetain = h.cdp.retainBackground;
+  let stalledTabId = null;
+  h.cdp.retainBackground = async id => {
+    if (stalledTabId === null && id !== b.tabId) {
+      stalledTabId = id;
+      return never();
+    }
+    return baseRetain(id);
+  };
+
+  const openA = h.spaces.command({ action: 'open', url: 'https://example.test/a', label: 'bot-a' }, 'bot-a');
+  // Yield a tick so openA enters retainBackground and stalls.
+  await new Promise(resolve => setTimeout(resolve, 10));
+
+  // While A is stalled, unrelated list, open (bot-c), guard (bot-b), and non-task tab guard must complete immediately.
+  const start = Date.now();
+  const [listB, c] = await Promise.all([
+    h.spaces.command({ action: 'list' }, 'bot-b'),
+    h.spaces.command({ action: 'open', url: 'https://example.test/c', label: 'bot-c' }, 'bot-c'),
+    h.spaces.guard(b.tabId, 'bot-b'),
+    h.spaces.guard(99999, 'unrelated-bot'),
+  ]);
+  const elapsed = Date.now() - start;
+  assert.ok(elapsed < 60, `unrelated operations should not wait for space A timeout (took ${elapsed}ms)`);
+  assert.equal(c.state, 'running');
+  assert.ok(listB.spaces.some(s => s.spaceId === b.spaceId));
+
+  // Space A must eventually time out and degrade cleanly to interrupted instead of wedging forever.
+  const a = await openA;
+  assert.equal(a.state, 'interrupted');
+  assert.equal(a.pauseReason, 'control-unavailable');
+
+  // Verify windows.create hang also times out cleanly without blocking other bots or leaking quota.
+  const baseCreate = h.chrome.windows.create;
+  let blockedFirst = false;
+  h.chrome.windows.create = async p => {
+    if (!blockedFirst && p.url.includes('hang-win')) {
+      blockedFirst = true;
+      return never();
+    }
+    return baseCreate(p);
+  };
+  const hangingWinOpen = h.spaces.command({ action: 'open', url: 'https://example.test/hang-win' }, 'bot-d');
+  await new Promise(resolve => setTimeout(resolve, 10));
+  const dHealthy = await h.spaces.command({ action: 'open', url: 'https://example.test/ok-win' }, 'bot-d');
+  assert.equal(dHealthy.state, 'running');
+  await assert.rejects(hangingWinOpen, /Timed out during chrome\.windows\.create/);
+});
+
+test('hanging guard or releasePage in one space isolates other spaces and recovers after timeout', async () => {
+  const h = setupMulti({ opTimeoutMs: 70, releaseTimeoutMs: 40 });
+  const a = await h.spaces.command({ action: 'open', url: 'https://example.test/a', label: 'space-a' }, 'bot-a');
+  const b = await h.spaces.command({ action: 'open', url: 'https://example.test/b', label: 'space-b' }, 'bot-b');
+
+  // Hang chrome.tabs.get only for space A's tab.
+  const baseGet = h.chrome.tabs.get;
+  let hangA = true;
+  h.chrome.tabs.get = async id => {
+    if (hangA && id === a.tabId) return new Promise(() => {});
+    return baseGet(id);
+  };
+
+  const guardA = h.spaces.guard(a.tabId, 'bot-a');
+  await new Promise(resolve => setTimeout(resolve, 10));
+
+  // While space A's guard is hung, space B and dispatcher commands for B must run freely.
+  const d = dispatcher(h);
+  const start = Date.now();
+  const [readB, listAll, statusA] = await Promise.all([
+    d.send('read_text', { spaceId: b.spaceId, tabId: b.tabId }, 'bot-b'),
+    h.spaces.command({ action: 'list' }, 'bot-b'),
+    h.spaces.command({ action: 'status', spaceId: a.spaceId }, 'bot-a'),
+  ]);
+  const elapsed = Date.now() - start;
+  assert.ok(elapsed < 55, `other spaces and read-only queries must not block (took ${elapsed}ms)`);
+  assert.equal(readB.ok, true);
+  assert.equal(readB.data.text, 'Fixture page');
+  assert.ok(listAll.spaces.some(s => s.spaceId === b.spaceId));
+  assert.equal(statusA.state, 'running');
+
+  // Space A's hung guard fails with SPACE_TIMEOUT and releases its lock.
+  await assert.rejects(guardA, error => error.code === 'SPACE_TIMEOUT');
+  hangA = false;
+  await h.spaces.guard(a.tabId, 'bot-a');
+
+  // Hanging releaseBackground and releaseCapture on space A must also time out without wedging space B or A.
+  h.cdp.releaseBackground = async id => {
+    if (id === a.tabId) return new Promise(() => {});
+    h.held.delete(id);
+  };
+  h.setReleaseCapture(async id => {
+    if (id === a.tabId) return new Promise(() => {});
+  });
+  const stopA = h.spaces.command({ action: 'stop', spaceId: a.spaceId }, 'bot-a');
+  await new Promise(resolve => setTimeout(resolve, 10));
+  await h.spaces.guard(b.tabId, 'bot-b');
+  const stoppedA = await stopA;
+  assert.equal(stoppedA.state, 'stopped');
+});
+
+test('concurrent mutations across independent spaces preserve all updates without lost writes', async () => {
+  const h = setupMulti();
+  const [a, b] = await Promise.all([
+    h.spaces.command({ action: 'open', url: 'https://example.test/a', label: 'alpha' }, 'bot-a'),
+    h.spaces.command({ action: 'open', url: 'https://example.test/b', label: 'beta' }, 'bot-b'),
+  ]);
+  await Promise.all([
+    h.spaces.command({ action: 'report', spaceId: a.spaceId, message: 'progress-a' }, 'bot-a'),
+    h.spaces.command({ action: 'report', spaceId: b.spaceId, message: 'progress-b' }, 'bot-b'),
+    h.spaces.command({ action: 'new-page', spaceId: a.spaceId, pageLabel: 'a2', url: 'https://example.test/a2' }, 'bot-a'),
+    h.spaces.command({ action: 'new-page', spaceId: b.spaceId, pageLabel: 'b2', url: 'https://example.test/b2' }, 'bot-b'),
+  ]);
+  const [sa, sb] = await Promise.all([
+    h.spaces.command({ action: 'status', spaceId: a.spaceId }, 'bot-a'),
+    h.spaces.command({ action: 'status', spaceId: b.spaceId }, 'bot-b'),
+  ]);
+  assert.equal(sa.progress, 'progress-a');
+  assert.equal(sb.progress, 'progress-b');
+  assert.deepEqual(sa.pages.map(p => p.label), ['main', 'a2']);
+  assert.deepEqual(sb.pages.map(p => p.label), ['main', 'b2']);
+});
+
+test('stale recovered spaces are never refreshed across reloads and auto-clean on startup and alarms', async () => {
+  const ONE_WEEK_MS = 7 * 24 * 60 * 60 * 1000;
+  const h = setupMulti({ opTimeoutMs: 60, releaseTimeoutMs: 40 });
+
+  // Open a space, restart browser so it becomes an empty recovered space (pages: [], missingPages: [main]).
+  const s1 = await h.spaces.command({ action: 'open', url: 'https://example.test/rec-empty' }, 'bot-a');
+  let restored = h.restart();
+  let [rec] = (await restored.humanCommand({ action: 'list' })).spaces;
+  assert.equal(rec.spaceId, s1.spaceId);
+  assert.equal(rec.state, 'recovered');
+  const firstRecoveredAt = rec.updatedAt;
+
+  // Reloading 6 minutes later must NOT reset updatedAt on an already-recovered space.
+  h.advance(6 * 60 * 1000);
+  restored = h.reload();
+  [rec] = (await restored.humanCommand({ action: 'list' })).spaces;
+  assert.equal(rec.updatedAt, firstRecoveredAt);
+
+  // Another 4 minutes later (10 minutes total), startup maintenance auto-clears the empty recovered card.
+  h.advance(4 * 60 * 1000);
+  restored = h.reload();
+  assert.deepEqual((await restored.humanCommand({ action: 'list' })).spaces, []);
+
+  // Seed 20 week-old recovered zombie spaces (mix of empty and paged) plus 1 abandoned week-old running space
+  // and 1 broken space whose tabs.remove hangs, alongside 1 fresh running space.
+  const h2 = setupMulti({ opTimeoutMs: 50, releaseTimeoutMs: 30 });
+  const freshNow = ONE_WEEK_MS + 10000;
+  h2.setTime(freshNow);
+
+  const archiveTasks = {};
+  for (let i = 1; i <= 20; i++) {
+    const id = `zombie-${i}`;
+    const age = freshNow - (i * 60 * 60 * 1000); // 1h to 20h old
+    if (i <= 10) {
+      archiveTasks[id] = {
+        id, owner: `old-bot-${i}`, label: `Zombie Empty ${i}`,
+        windowId: null, tabId: null, pages: [], missingPages: [{ label: 'main', openedBy: 'agent' }],
+        recovered: true, state: 'recovered', pauseReason: 'reload',
+        expiresAt: age + 900000, updatedAt: age, lastActivityAt: age,
+      };
+    } else {
+      const winId = 500 + i;
+      const tabId = 600 + i;
+      h2.tabs.set(tabId, { id: tabId, windowId: winId, url: `https://example.test/z/${i}` });
+      archiveTasks[id] = {
+        id, owner: `old-bot-${i}`, label: `Zombie Paged ${i}`,
+        windowId: winId, tabId,
+        pages: [{ label: 'main', tabId, openedBy: 'agent', windowId: winId, lastActivityAt: age }],
+        missingPages: [], recovered: true, state: 'recovered', pauseReason: 'reload',
+        expiresAt: age + 900000, updatedAt: age, lastActivityAt: age,
+      };
+    }
+  }
+  // Week-old abandoned running space whose lease expired days ago.
+  const abandonedAt = freshNow - ONE_WEEK_MS;
+  archiveTasks['abandoned-running'] = {
+    id: 'abandoned-running', owner: 'old-bot-run', label: 'Abandoned Running',
+    windowId: null, tabId: null, pages: [], missingPages: [{ label: 'main', openedBy: 'agent' }],
+    recovered: false, state: 'running', pauseReason: null,
+    expiresAt: abandonedAt + 900000, updatedAt: abandonedAt, lastActivityAt: abandonedAt,
+  };
+  await h2.chrome.storage.local.set({ beatTaskArchive: { version: 2, tasks: archiveTasks } });
+
+  // Startup after reload must immediately purge all 21 stale zombie/abandoned spaces.
+  const cleanInstance = h2.reload();
+  const remainingAfterStartup = (await cleanInstance.humanCommand({ action: 'list' })).spaces;
+  assert.deepEqual(remainingAfterStartup, []);
+  assert.equal(h2.local().beatEmptyTaskHistory.length >= 11, true);
+
+  // Also verify: onAlarm cleans all healthy stale recovered spaces even when one bad space's cleanup hangs.
+  const h3 = setupMulti({ opTimeoutMs: 50, releaseTimeoutMs: 30 });
+  const bad = await h3.spaces.command({ action: 'open', url: 'https://example.test/bad' }, 'bot-bad');
+  const good = await h3.spaces.command({ action: 'open', url: 'https://example.test/good' }, 'bot-good');
+  const active = await h3.spaces.command({ action: 'open', url: 'https://example.test/active', leaseMs: 3600000 }, 'bot-active');
+
+  // Put bad and good into interrupted/recovered state while active keeps running.
+  h3.held.delete(bad.tabId);
+  await assert.rejects(h3.spaces.guard(bad.tabId, 'bot-bad'), /detached/);
+  h3.held.delete(good.tabId);
+  await assert.rejects(h3.spaces.guard(good.tabId, 'bot-good'), /detached/);
+
+  // tabs.onUpdated on inactive space must NOT refresh its inactivity clock.
+  h3.advance(THIRTY_MINUTES - 1000);
+  h3.listeners.updated(good.tabId, { url: 'https://example.test/good?redirect=1' });
+  await new Promise(resolve => setTimeout(resolve, 10));
+  h3.advance(1000);
+
+  // Make bad's tabs.remove hang while good's tabs.remove succeeds.
+  const baseRemove = h3.chrome.tabs.remove;
+  h3.chrome.tabs.remove = async id => {
+    if (id === bad.tabId) return new Promise(() => {});
+    return baseRemove(id);
+  };
+
+  const afterAlarm = await sweep(h3);
+  const remainingIds = afterAlarm.map(s => s.spaceId).sort();
+  assert.equal(remainingIds.includes(good.spaceId), false, 'stale good space must be cleaned despite bad space hanging');
+  assert.equal(remainingIds.includes(active.spaceId), true, 'active running space must stay alive');
+  assert.equal(remainingIds.includes(bad.spaceId), true, 'bad space stays retryable after timeout');
+});
+
+test('lease maintenance alarm is not reset on worker wake when already registered', async () => {
+  const h = setupMulti();
+  // Let async chrome.alarms.get resolve.
+  await h.spaces.humanCommand({ action: 'list' });
+  const leaseCreatesBefore = h.calls.filter(c => c[0] === 'alarm' && c[1] === 'beat-space-leases').length;
+  assert.equal(leaseCreatesBefore, 1);
+
+  // Simulating another service worker wake while alarm already exists must not recreate/reset it.
+  const woken = h.reload();
+  await woken.humanCommand({ action: 'list' });
+  const leaseCreatesAfter = h.calls.filter(c => c[0] === 'alarm' && c[1] === 'beat-space-leases').length;
+  assert.equal(leaseCreatesAfter, 1);
+});

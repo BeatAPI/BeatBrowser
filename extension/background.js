@@ -280,6 +280,10 @@ const reply = (id, ok, payload, k) => {
 const emit = (event, extra = {}) => toBridge({ type: 'event', event, ...extra });
 
 const NO_SLOT_CMDS = new Set(['tabs', 'spaces', 'download', 'reload', 'status']);
+const SPACES_SELF_GUARDED = new Set([
+  'resume', 'list', 'open', 'claim', 'status', 'pages', 'events',
+  'stop', 'finish', 'finish-if-running', 'interrupt-if-running', 'handoff', 'notifications',
+]);
 
 async function onMessage(msg) {
   if (msg.type === 'fast_settings_result') {
@@ -312,9 +316,9 @@ async function onMessage(msg) {
     const tabId = NO_SLOT_CMDS.has(msg.cmd) ? msg.tabId : await resolveTab(msg.tabId, msg.sid, ctx);
     
     
-    // Resume validates the paused space and its page inside the serialized lifecycle command.
-    const isResume = msg.cmd === 'spaces' && msg.params?.action === 'resume';
-    if (tabId && !isResume) await taskSpaces.guard(tabId, msg.sid, {
+    // Lifecycle and read-only spaces actions validate ownership and state inside taskSpaces.command.
+    const skipGuard = msg.cmd === 'spaces' && SPACES_SELF_GUARDED.has(msg.params?.action);
+    if (tabId && !skipGuard) await taskSpaces.guard(tabId, msg.sid, {
       mayFocus: msg.params?.focus === true || (msg.cmd === 'ask' && msg.params?.focus !== false),
     });
     const dataAndTip = await readBudget.run(tabId, msg.sid, msg.cmd, msg.params || {}, async () => {

@@ -115,7 +115,11 @@ export function createNetworkReader(chrome, cdp, waitForReady) {
     if (!scope) return;
     clearTimeout(scope.timer);
     scopes.delete(tabId);
-    return inject(tabId, {stop:true, token:scope.token}).catch(() => {});
+    let timer;
+    return Promise.race([
+      inject(tabId, {stop:true, token:scope.token}),
+      new Promise(resolve => { timer = setTimeout(resolve, 4000); }),
+    ]).finally(() => clearTimeout(timer)).catch(() => {});
   }
   chrome.tabs.onRemoved.addListener(tabId => { void release(tabId); });
   // Ordinary-mode reload cannot install a single-tab document-start script
