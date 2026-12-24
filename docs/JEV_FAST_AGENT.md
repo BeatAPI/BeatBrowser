@@ -96,7 +96,7 @@ synchronous typed-decision API, not chat completions or an asynchronous
 generation task. Optional free text uses `POST /v1/chat/completions` with the
 explicit text model. Neither path has a hidden retry loop.
 
-The API contract was reviewed in the [BeatAPI Decisions documentation](https://docs.beatapi.io/decisions)
+The API contract was reviewed in the [BeatAPI Decisions documentation](https://beatapi.io/docs/decisions)
 and [JEV product page](https://beatapi.io/jev-api) on 2026-09-20. A real paid
 provider request is not part of the offline implementation tests. A separate
 signed-in X control benchmark later used the live BeatAPI endpoint; see
