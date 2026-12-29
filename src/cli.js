@@ -62,18 +62,25 @@ switch (cmd) {
       console.log(p.save != null ? saveLearnings(p.domain, p.save) : getLearnings(p.domain));
       break;
     }
+    const params = argv[2] ? JSON.parse(argv[2]) : {};
+    if (argv[1] === 'upload' && Object.hasOwn(params, 'path') && params.path !== undefined) {
+      try {
+        const { validateUploadPath, readValidatedUploadFile } = await import('./lib/upload-path.js');
+        const { realPath } = validateUploadPath(params.path);
+        const buf = readValidatedUploadFile(realPath);
+        const ext = path.extname(realPath).toLowerCase();
+        params.type = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.mp4': 'video/mp4', '.mov': 'video/quicktime', '.pdf': 'application/pdf' }[ext] || 'application/octet-stream';
+        params.name = path.basename(realPath);
+        params.base64 = buf.toString('base64');
+        delete params.path;
+      } catch (e) {
+        console.error(`[${e.code || 'INTERNAL'}] ${e.message}`);
+        process.exit(1);
+      }
+    }
     const { BridgeClient } = await import('./lib/rpc.js');
     const c = new BridgeClient({ client: 'cli' });
     await c.connect();
-    const params = argv[2] ? JSON.parse(argv[2]) : {};
-    if (argv[1] === 'upload' && params.path) {
-      const buf = fs.readFileSync(params.path);
-      const ext = path.extname(params.path).toLowerCase();
-      params.type = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp' }[ext] || 'application/octet-stream';
-      params.name = path.basename(params.path);
-      params.base64 = buf.toString('base64');
-      delete params.path;
-    }
     try {
       const data = await c.call(argv[1], params, { tabId: params.tabId });
       
