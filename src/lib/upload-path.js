@@ -14,6 +14,7 @@ const SENSITIVE_DIR_SEGMENTS = new Set([
   '.gcloud',
   '.docker',
   '.beat-browser',
+  '.git',
   'keychains',
 ]);
 
@@ -42,6 +43,12 @@ const SENSITIVE_FILENAMES = new Set([
   '.pypirc',
   '.git-credentials',
   '.htpasswd',
+  '.bashrc',
+  '.bash_profile',
+  '.zshrc',
+  '.zprofile',
+  '.profile',
+  'crontab',
   'credentials',
   'credentials.json',
   'secrets.json',
@@ -67,8 +74,8 @@ const SENSITIVE_EXTENSIONS = [
   '.keychain-db',
 ];
 
-function blocked(message) {
-  return Object.assign(new Error(message), { code: 'UPLOAD_BLOCKED' });
+function blocked(message, code = 'UPLOAD_BLOCKED') {
+  return Object.assign(new Error(message), { code });
 }
 
 function hasSegmentSequence(segments, sequence) {
@@ -185,6 +192,143 @@ export function validateUploadPath(rawPath, options = {}) {
   }
 
   return { realPath, stat };
+}
+
+function resolveAllowedDir(allowedDirSetting, code = 'UPLOAD_BLOCKED', envName = 'BEATBROWSER_UPLOAD_DIR') {
+  if (typeof allowedDirSetting !== 'string' || allowedDirSetting.trim().length === 0) {
+    return null;
+  }
+  if (allowedDirSetting.includes('\0')) {
+    throw blocked(`Save/upload blocked: ${envName} is invalid.`, code);
+  }
+  let rootReal;
+  try {
+    rootReal = fs.realpathSync(path.resolve(allowedDirSetting));
+    if (!fs.statSync(rootReal).isDirectory()) {
+      throw blocked(`Blocked: ${envName} must be an existing directory.`, code);
+    }
+  } catch (error) {
+    if (error?.code === code) throw error;
+    throw blocked(`Blocked: ${envName} must be an existing directory.`, code);
+  }
+  return rootReal;
+}
+
+function canonicalizeTargetWithExistingAncestor(absPath) {
+  const missing = [];
+  let cursor = absPath;
+  while (!fs.existsSync(cursor)) {
+    const parent = path.dirname(cursor);
+    if (parent === cursor) break;
+    missing.unshift(path.basename(cursor));
+    cursor = parent;
+  }
+  const realBase = fs.existsSync(cursor) ? fs.realpathSync(cursor) : cursor;
+  return missing.length ? path.join(realBase, ...missing) : realBase;
+}
+
+export function validateSavePath(rawPath, options = {}) {
+  if (typeof rawPath !== 'string' || rawPath.trim().length === 0) {
+    throw blocked('Save blocked: file path must be a non-empty string.', 'SAVE_BLOCKED');
+  }
+  if (rawPath.includes('\0')) {
+    throw blocked('Save blocked: file path must not contain null bytes.', 'SAVE_BLOCKED');
+  }
+
+  const absPath = path.resolve(rawPath);
+  if (isSensitivePath(absPath)) {
+    throw blocked('Save blocked: writing to sensitive credential, key, or shell files is not permitted.', 'SAVE_BLOCKED');
+  }
+
+  let targetPath;
+  try {
+    targetPath = canonicalizeTargetWithExistingAncestor(absPath);
+  } catch (error) {
+    if (error?.code === 'ELOOP') {
+      throw blocked('Save blocked: file path contains too many symbolic links.', 'SAVE_BLOCKED');
+    }
+    throw blocked('Save blocked: unable to resolve target save path.', 'SAVE_BLOCKED');
+  }
+
+  if (isSensitivePath(targetPath)) {
+    throw blocked('Save blocked: writing to sensitive credential, key, or shell files is not permitted.', 'SAVE_BLOCKED');
+  }
+
+  const allowedDirSetting = Object.hasOwn(options, 'allowedDir')
+    ? options.allowedDir
+    : process.env.BEATBROWSER_SAVE_DIR;
+  const rootReal = resolveAllowedDir(allowedDirSetting, 'SAVE_BLOCKED', 'BEATBROWSER_SAVE_DIR');
+  if (rootReal && !isWithinDirectory(rootReal, targetPath)) {
+    throw blocked('Save blocked: target path must reside within BEATBROWSER_SAVE_DIR.', 'SAVE_BLOCKED');
+  }
+
+  try {
+    const stat = fs.lstatSync(targetPath);
+    if (stat.isSymbolicLink()) {
+      throw blocked('Save blocked: overwriting symbolic links is not permitted.', 'SAVE_BLOCKED');
+    }
+    if (stat.isDirectory()) {
+      throw blocked('Save blocked: target path must be a file, not a directory.', 'SAVE_BLOCKED');
+    }
+  } catch (error) {
+    if (error?.code === 'SAVE_BLOCKED') throw error;
+    if (error?.code !== 'ENOENT') {
+      throw blocked('Save blocked: unable to inspect target save path.', 'SAVE_BLOCKED');
+    }
+  }
+
+  return { targetPath };
+}
+
+export function writeValidatedSaveFile(rawPath, data, options = {}) {
+  const { targetPath } = validateSavePath(rawPath, options);
+  fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+  const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | (fs.constants.O_NOFOLLOW || 0);
+  let fd;
+  try {
+    fd = fs.openSync(targetPath, flags, 0o644);
+    const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+    fs.writeFileSync(fd, buf);
+    return targetPath;
+  } catch (error) {
+    if (error?.code === 'SAVE_BLOCKED') throw error;
+    if (error?.code === 'ELOOP') {
+      throw blocked('Save blocked: symbolic links are not permitted at target save path.', 'SAVE_BLOCKED');
+    }
+    throw blocked('Save blocked: unable to write target file.', 'SAVE_BLOCKED');
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch { /* ignore close error */ }
+    }
+  }
+}
+
+export function moveValidatedDownloadFile(srcPath, rawPath, options = {}) {
+  const { targetPath } = validateSavePath(rawPath, options);
+  fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+  try {
+    const stat = fs.lstatSync(targetPath);
+    if (stat.isSymbolicLink()) {
+      throw blocked('Save blocked: overwriting symbolic links is not permitted.', 'SAVE_BLOCKED');
+    }
+  } catch (error) {
+    if (error?.code === 'SAVE_BLOCKED') throw error;
+    if (error?.code !== 'ENOENT') {
+      throw blocked('Save blocked: unable to inspect target save path.', 'SAVE_BLOCKED');
+    }
+  }
+  try {
+    fs.renameSync(srcPath, targetPath);
+    return targetPath;
+  } catch (error) {
+    if (error?.code === 'EXDEV') {
+      const buf = fs.readFileSync(srcPath);
+      writeValidatedSaveFile(targetPath, buf, options);
+      try { fs.unlinkSync(srcPath); } catch { /* ignore cleanup error */ }
+      return targetPath;
+    }
+    throw error;
+  }
 }
 
 export function readValidatedUploadFile(realPath, { maxBytes } = {}) {

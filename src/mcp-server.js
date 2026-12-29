@@ -11,7 +11,7 @@ import { resolveHost } from './lib/host.js';
 import { flatCount } from '../extension/script.js';
 import { getLearnings, saveLearnings } from './lib/learnings.js';
 import { audit } from './lib/paths.js';
-import { validateUploadPath, readValidatedUploadFile } from './lib/upload-path.js';
+import { validateUploadPath, readValidatedUploadFile, writeValidatedSaveFile, moveValidatedDownloadFile } from './lib/upload-path.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { VERSION } from './lib/version.js';
@@ -683,33 +683,28 @@ export async function startMcpServer({ client = 'unknown', fastAgentEnabled,
 
       
       if (name === 'download' && args.savePath && data.path) {
-        fs.mkdirSync(path.dirname(args.savePath), { recursive: true });
-        fs.renameSync(data.path, args.savePath);
-        return { content: [{ type: 'text', text: `Downloaded ${Math.round((data.bytes || 0) / 1024)}KB → ${args.savePath}` }] };
+        const savedPath = moveValidatedDownloadFile(data.path, args.savePath);
+        return { content: [{ type: 'text', text: `Downloaded ${Math.round((data.bytes || 0) / 1024)}KB → ${savedPath}` }] };
       }
 
-      
-      
       if (name === 'screenshot' && data.dataUrl) {
         const [head, b64] = data.dataUrl.split(',');
         const mime = /^data:(image\/\w+)/.exec(head)?.[1] || 'image/png';
         if (args.savePath) {
-          fs.mkdirSync(path.dirname(args.savePath), { recursive: true });
-          fs.writeFileSync(args.savePath, Buffer.from(b64, 'base64'));
-          return { content: [{ type: 'text', text: `Saved screenshot ${Math.round(b64.length * 3 / 4 / 1024)}KB (${mime}${data.scale && data.scale !== 1 ? `, scaled to ${Math.round(data.scale * 100)}%` : ''}) → ${args.savePath}` }] };
+          const savedPath = writeValidatedSaveFile(args.savePath, Buffer.from(b64, 'base64'));
+          return { content: [{ type: 'text', text: `Saved screenshot ${Math.round(b64.length * 3 / 4 / 1024)}KB (${mime}${data.scale && data.scale !== 1 ? `, scaled to ${Math.round(data.scale * 100)}%` : ''}) → ${savedPath}` }] };
         }
         return {
           content: [{ type: 'image', data: b64, mimeType: mime }],
         };
       }
-      
+
       if (data.base64) {
         if (!args.savePath) {
           return { content: [{ type: 'text', text: `[savePath required] Fetched ${Math.round(data.bytes / 1024)}KB ${data.ct}, but binary bodies are not returned into the conversation. Call again with savePath.` }], isError: true };
         }
-        fs.mkdirSync(path.dirname(args.savePath), { recursive: true });
-        fs.writeFileSync(args.savePath, Buffer.from(data.base64, 'base64'));
-        return { content: [{ type: 'text', text: `Saved ${Math.round(data.bytes / 1024)}KB (${data.ct}) → ${args.savePath}` }] };
+        const savedPath = writeValidatedSaveFile(args.savePath, Buffer.from(data.base64, 'base64'));
+        return { content: [{ type: 'text', text: `Saved ${Math.round(data.bytes / 1024)}KB (${data.ct}) → ${savedPath}` }] };
       }
       const body = data.untrusted
         ? wrapUntrusted(data.text, data.meta)
