@@ -11,6 +11,7 @@ import { resolveHost } from './lib/host.js';
 import { flatCount } from '../extension/script.js';
 import { getLearnings, saveLearnings } from './lib/learnings.js';
 import { audit } from './lib/paths.js';
+import { validateUploadPath, readValidatedUploadFile } from './lib/upload-path.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { VERSION } from './lib/version.js';
@@ -634,40 +635,18 @@ export async function startMcpServer({ client = 'unknown', fastAgentEnabled,
         return { content: [{ type: 'text', text }] };
       }
 
+      if (name === 'upload') {
+        const validated = validateUploadPath(args.path);
+        if (!bridge.ws) await bridge.connect();
+        return await handleUpload(bridge, args, validated);
+      }
+
       if (!bridge.ws) await bridge.connect();
 
       
       
       if (name === 'fetch' && args.pages && !args.binary) {
         return { content: [{ type: 'text', text: await fetchPages(bridge, args) }] };
-      }
-
-      
-      
-      
-      
-      if (name === 'upload') {
-        const st = fs.statSync(args.path);
-        const ext = path.extname(args.path).toLowerCase();
-        const mime = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.mp4': 'video/mp4', '.mov': 'video/quicktime', '.pdf': 'application/pdf' }[ext] || 'application/octet-stream';
-        const base = { spaceId: args.spaceId, path: args.path, name: path.basename(args.path), type: mime, bytes: st.size, selector: args.selector, dropSelector: args.dropSelector };
-        
-        const timeoutMs = Math.max(60000, Math.round(st.size / (1024 * 1024)) * 1000);
-        let out = args.dropSelector ? null : await bridge.call('upload', base, { tabId: args.tabId, timeoutMs });
-        if (!out || out.needBytes) {
-          
-          
-          const DROP_MAX = 48 * 1024 * 1024;
-          if (st.size > DROP_MAX) {
-            const why = out?.reason ? ` (${out.reason})` : '';
-            throw new Error(`This page only accepts drag-and-drop uploads${why}, and a drop has to move the file into the browser, ` +
-              `so ${(st.size / 1024 / 1024).toFixed(0)}MB is over the ${DROP_MAX / 1024 / 1024}MB limit. ` +
-              `Compress it, or use a real file input on the page (pass a selector).`);
-          }
-          out = await bridge.call('upload', { ...base, base64: fs.readFileSync(args.path).toString('base64') },
-            { tabId: args.tabId, timeoutMs });
-        }
-        return { content: [{ type: 'text', text: out.text }] };
       }
 
       
@@ -758,6 +737,48 @@ export async function startMcpServer({ client = 'unknown', fastAgentEnabled,
 
 const pathGet = (obj, p) => String(p || '').split('.').filter(Boolean).reduce((o, k) => (o == null ? undefined : o[k]), obj);
 const EMPTY_BODY = /^\s*(\[\s*\]|\{\s*\}|null)?\s*$/;
+
+const UPLOAD_MIME = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.mp4': 'video/mp4',
+  '.mov': 'video/quicktime',
+  '.pdf': 'application/pdf',
+};
+const UPLOAD_DROP_MAX = 48 * 1024 * 1024;
+
+export async function handleUpload(bridge, args = {}, validated = validateUploadPath(args.path)) {
+  const { realPath, stat: st } = validated;
+  const ext = path.extname(realPath).toLowerCase();
+  const mime = UPLOAD_MIME[ext] || 'application/octet-stream';
+  const base = {
+    spaceId: args.spaceId,
+    path: realPath,
+    name: path.basename(realPath),
+    type: mime,
+    bytes: st.size,
+    selector: args.selector,
+    dropSelector: args.dropSelector,
+  };
+
+  const timeoutMs = Math.max(60000, Math.round(st.size / (1024 * 1024)) * 1000);
+  let out = args.dropSelector ? null : await bridge.call('upload', base, { tabId: args.tabId, timeoutMs });
+  if (!out || out.needBytes) {
+    if (st.size > UPLOAD_DROP_MAX) {
+      const why = out?.reason ? ` (${out.reason})` : '';
+      throw new Error(`This page only accepts drag-and-drop uploads${why}, and a drop has to move the file into the browser, ` +
+        `so ${(st.size / 1024 / 1024).toFixed(0)}MB is over the ${UPLOAD_DROP_MAX / 1024 / 1024}MB limit. ` +
+        `Compress it, or use a real file input on the page (pass a selector).`);
+    }
+    const bytes = readValidatedUploadFile(realPath, { maxBytes: UPLOAD_DROP_MAX });
+    out = await bridge.call('upload', { ...base, bytes: bytes.length, base64: bytes.toString('base64') },
+      { tabId: args.tabId, timeoutMs });
+  }
+  return { content: [{ type: 'text', text: out.text }] };
+}
 
 export async function fetchPages(bridge, args) {
   const pg = args.pages || {};

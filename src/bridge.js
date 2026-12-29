@@ -9,6 +9,7 @@
 import { WebSocketServer } from 'ws';
 import fs from 'node:fs';
 import { DEFAULT_PORT, writeBridgeInfo, newToken, tokenEquals, audit, ensureHome, ALLOWLIST_FILE } from './lib/paths.js';
+import { validateUploadPath } from './lib/upload-path.js';
 import { VERSION } from './lib/version.js';
 
 import { scrubProse } from '../extension/redact.js';
@@ -413,6 +414,16 @@ export function startBridge({ port = DEFAULT_PORT, token = newToken(), writeInfo
     if (gate) {
       audit({ ev: 'blocked', cmd: msg.cmd, client: ws.client, reason: gate.code });
       return send(ws, { type: 'res', id: msg.id, ok: false, error: gate });
+    }
+    if (msg.cmd === 'upload' && msg.params && Object.hasOwn(msg.params, 'path') && msg.params.path !== undefined) {
+      try {
+        const { realPath } = validateUploadPath(msg.params.path);
+        msg = { ...msg, params: { ...msg.params, path: realPath } };
+      } catch (error) {
+        const code = error.code || 'UPLOAD_BLOCKED';
+        audit({ ev: 'blocked', cmd: msg.cmd, client: ws.client, reason: code });
+        return send(ws, { type: 'res', id: msg.id, ok: false, error: { code, message: error.message } });
+      }
     }
 
     
