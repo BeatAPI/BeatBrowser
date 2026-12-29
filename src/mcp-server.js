@@ -647,10 +647,23 @@ export async function startMcpServer({ client = 'unknown', fastAgentEnabled,
       
       
       if (name === 'upload') {
-        const st = fs.statSync(args.path);
-        const ext = path.extname(args.path).toLowerCase();
+        const resolvedPath = fs.realpathSync(path.resolve(String(args.path || '')));
+        const normPath = resolvedPath.replace(/\\/g, '/').toLowerCase();
+        const forbidden = ['/.ssh/', '/.aws/', '/.gnupg/', '/.kube/', '/.env', '/etc/passwd', '/etc/shadow', 'id_rsa', 'id_ed25519'];
+        if (forbidden.some((seg) => normPath.includes(seg))) {
+          throw new Error('Upload blocked: access to sensitive credential or system files is not permitted (CWE-22).');
+        }
+        if (process.env.BEATBROWSER_UPLOAD_DIR) {
+          const allowedRoot = fs.realpathSync(path.resolve(process.env.BEATBROWSER_UPLOAD_DIR));
+          const rel = path.relative(allowedRoot, resolvedPath);
+          if (rel.startsWith('..') || path.isAbsolute(rel)) {
+            throw new Error(`Upload blocked: file must reside within BEATBROWSER_UPLOAD_DIR (${allowedRoot}).`);
+          }
+        }
+        const st = fs.statSync(resolvedPath);
+        const ext = path.extname(resolvedPath).toLowerCase();
         const mime = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.mp4': 'video/mp4', '.mov': 'video/quicktime', '.pdf': 'application/pdf' }[ext] || 'application/octet-stream';
-        const base = { spaceId: args.spaceId, path: args.path, name: path.basename(args.path), type: mime, bytes: st.size, selector: args.selector, dropSelector: args.dropSelector };
+        const base = { spaceId: args.spaceId, path: resolvedPath, name: path.basename(resolvedPath), type: mime, bytes: st.size, selector: args.selector, dropSelector: args.dropSelector };
         
         const timeoutMs = Math.max(60000, Math.round(st.size / (1024 * 1024)) * 1000);
         let out = args.dropSelector ? null : await bridge.call('upload', base, { tabId: args.tabId, timeoutMs });
@@ -664,7 +677,7 @@ export async function startMcpServer({ client = 'unknown', fastAgentEnabled,
               `so ${(st.size / 1024 / 1024).toFixed(0)}MB is over the ${DROP_MAX / 1024 / 1024}MB limit. ` +
               `Compress it, or use a real file input on the page (pass a selector).`);
           }
-          out = await bridge.call('upload', { ...base, base64: fs.readFileSync(args.path).toString('base64') },
+          out = await bridge.call('upload', { ...base, base64: fs.readFileSync(resolvedPath).toString('base64') },
             { tabId: args.tabId, timeoutMs });
         }
         return { content: [{ type: 'text', text: out.text }] };
