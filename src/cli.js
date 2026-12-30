@@ -78,6 +78,15 @@ switch (cmd) {
         process.exit(1);
       }
     }
+    if (Object.hasOwn(params, 'savePath') && params.savePath !== undefined) {
+      try {
+        const { validateSavePath } = await import('./lib/upload-path.js');
+        validateSavePath(params.savePath);
+      } catch (e) {
+        console.error(`[${e.code || 'INTERNAL'}] ${e.message}`);
+        process.exit(1);
+      }
+    }
     const { BridgeClient } = await import('./lib/rpc.js');
     const c = new BridgeClient({ client: 'cli' });
     await c.connect();
@@ -86,23 +95,24 @@ switch (cmd) {
       
       
       if (data?.path && params.savePath) {
-        fs.mkdirSync(path.dirname(params.savePath), { recursive: true });
-        fs.renameSync(data.path, params.savePath);
-        console.log(`${Math.round((data.bytes || 0) / 1024)}KB → ${params.savePath}`);
+        const { moveValidatedDownloadFile } = await import('./lib/upload-path.js');
+        const savedPath = moveValidatedDownloadFile(data.path, params.savePath);
+        console.log(`${Math.round((data.bytes || 0) / 1024)}KB → ${savedPath}`);
         process.exit(0);
       }
       if (data?.base64) {
+        const { writeValidatedSaveFile } = await import('./lib/upload-path.js');
         const out = params.savePath || path.join(process.cwd(), `download-${Date.now()}`);
-        fs.mkdirSync(path.dirname(out), { recursive: true });
-        fs.writeFileSync(out, Buffer.from(data.base64, 'base64'));
-        console.log(`${Math.round(data.bytes / 1024)}KB ${data.ct} → ${out}`);
+        const savedPath = writeValidatedSaveFile(out, Buffer.from(data.base64, 'base64'));
+        console.log(`${Math.round(data.bytes / 1024)}KB ${data.ct} → ${savedPath}`);
         process.exit(0);
       }
       
       if (data?.dataUrl) {
+        const { writeValidatedSaveFile } = await import('./lib/upload-path.js');
         const out = params.savePath || path.join(process.cwd(), `screenshot-${Date.now()}.png`);
-        fs.writeFileSync(out, Buffer.from(data.dataUrl.split(',')[1], 'base64'));
-        console.log(out);
+        const savedPath = writeValidatedSaveFile(out, Buffer.from(data.dataUrl.split(',')[1], 'base64'));
+        console.log(savedPath);
         process.exit(0);
       }
       

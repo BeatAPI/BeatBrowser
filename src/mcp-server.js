@@ -11,7 +11,13 @@ import { resolveHost } from './lib/host.js';
 import { flatCount } from '../extension/script.js';
 import { getLearnings, saveLearnings } from './lib/learnings.js';
 import { audit } from './lib/paths.js';
-import { validateUploadPath, readValidatedUploadFile } from './lib/upload-path.js';
+import {
+  validateUploadPath,
+  readValidatedUploadFile,
+  validateSavePath,
+  writeValidatedSaveFile,
+  moveValidatedDownloadFile,
+} from './lib/upload-path.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { VERSION } from './lib/version.js';
@@ -641,6 +647,10 @@ export async function startMcpServer({ client = 'unknown', fastAgentEnabled,
         return await handleUpload(bridge, args, validated);
       }
 
+      if (Object.hasOwn(args, 'savePath') && args.savePath !== undefined) {
+        validateSavePath(args.savePath);
+      }
+
       if (!bridge.ws) await bridge.connect();
 
       
@@ -683,9 +693,8 @@ export async function startMcpServer({ client = 'unknown', fastAgentEnabled,
 
       
       if (name === 'download' && args.savePath && data.path) {
-        fs.mkdirSync(path.dirname(args.savePath), { recursive: true });
-        fs.renameSync(data.path, args.savePath);
-        return { content: [{ type: 'text', text: `Downloaded ${Math.round((data.bytes || 0) / 1024)}KB → ${args.savePath}` }] };
+        const savedPath = moveValidatedDownloadFile(data.path, args.savePath);
+        return { content: [{ type: 'text', text: `Downloaded ${Math.round((data.bytes || 0) / 1024)}KB → ${savedPath}` }] };
       }
 
       
@@ -694,9 +703,8 @@ export async function startMcpServer({ client = 'unknown', fastAgentEnabled,
         const [head, b64] = data.dataUrl.split(',');
         const mime = /^data:(image\/\w+)/.exec(head)?.[1] || 'image/png';
         if (args.savePath) {
-          fs.mkdirSync(path.dirname(args.savePath), { recursive: true });
-          fs.writeFileSync(args.savePath, Buffer.from(b64, 'base64'));
-          return { content: [{ type: 'text', text: `Saved screenshot ${Math.round(b64.length * 3 / 4 / 1024)}KB (${mime}${data.scale && data.scale !== 1 ? `, scaled to ${Math.round(data.scale * 100)}%` : ''}) → ${args.savePath}` }] };
+          const savedPath = writeValidatedSaveFile(args.savePath, Buffer.from(b64, 'base64'));
+          return { content: [{ type: 'text', text: `Saved screenshot ${Math.round(b64.length * 3 / 4 / 1024)}KB (${mime}${data.scale && data.scale !== 1 ? `, scaled to ${Math.round(data.scale * 100)}%` : ''}) → ${savedPath}` }] };
         }
         return {
           content: [{ type: 'image', data: b64, mimeType: mime }],
@@ -707,9 +715,8 @@ export async function startMcpServer({ client = 'unknown', fastAgentEnabled,
         if (!args.savePath) {
           return { content: [{ type: 'text', text: `[savePath required] Fetched ${Math.round(data.bytes / 1024)}KB ${data.ct}, but binary bodies are not returned into the conversation. Call again with savePath.` }], isError: true };
         }
-        fs.mkdirSync(path.dirname(args.savePath), { recursive: true });
-        fs.writeFileSync(args.savePath, Buffer.from(data.base64, 'base64'));
-        return { content: [{ type: 'text', text: `Saved ${Math.round(data.bytes / 1024)}KB (${data.ct}) → ${args.savePath}` }] };
+        const savedPath = writeValidatedSaveFile(args.savePath, Buffer.from(data.base64, 'base64'));
+        return { content: [{ type: 'text', text: `Saved ${Math.round(data.bytes / 1024)}KB (${data.ct}) → ${savedPath}` }] };
       }
       const body = data.untrusted
         ? wrapUntrusted(data.text, data.meta)
@@ -781,6 +788,9 @@ export async function handleUpload(bridge, args = {}, validated = validateUpload
 }
 
 export async function fetchPages(bridge, args) {
+  if (Object.hasOwn(args, 'savePath') && args.savePath !== undefined) {
+    validateSavePath(args.savePath);
+  }
   const pg = args.pages || {};
   if (!pg.param && !pg.cursorParam) throw Object.assign(new Error('pages needs param (page-number parameter name) or cursorParam (cursor parameter name)'), { code: 'INTERNAL' });
   const max = Math.min(Math.max(Number(pg.max) || 10, 1), 50);
@@ -816,10 +826,12 @@ export async function fetchPages(bridge, args) {
   const kb = Math.round(pagesOut.reduce((s, p) => s + p.raw.length, 0) / 1024);
   const head = `Fetched ${pagesOut.length} pages · ${kb}KB total · ${stop}`;
   if (args.savePath) {
-    fs.mkdirSync(path.dirname(args.savePath), { recursive: true });
-    fs.writeFileSync(args.savePath, pagesOut.map((p) => JSON.stringify({ url: p.url, status: p.status, body: p.body })).join('\n') + '\n');
+    const savedPath = writeValidatedSaveFile(
+      args.savePath,
+      pagesOut.map((p) => JSON.stringify({ url: p.url, status: p.status, body: p.body })).join('\n') + '\n',
+    );
     const preview = pagesOut[0] ? pagesOut[0].raw.slice(0, 1500) : '';
-    return `${head} → ${args.savePath} (one JSON page per line: url/status/body)\n\n` + wrapUntrusted(`Page 1 preview:\n${preview}${preview.length >= 1500 ? '…' : ''}`);
+    return `${head} → ${savedPath} (one JSON page per line: url/status/body)\n\n` + wrapUntrusted(`Page 1 preview:\n${preview}${preview.length >= 1500 ? '…' : ''}`);
   }
   const cap = Number(args.maxBody) || 200000;
   let out = '', used = 0;
