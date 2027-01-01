@@ -1,5 +1,5 @@
 // [INPUT] Chrome storage areas, logical clock and bounded retry settings.
-// [OUTPUT] Fault-tolerant local storage wrapper with in-memory/session fallback and cooldown recovery.
+// [OUTPUT] Fault-tolerant local storage wrapper tracking only pending sets/deletes with cooldown recovery.
 // [POS] Extension storage resilience layer. [PROTOCOL] Healthy path preserves native behavior; no secrets logged.
 
 const DEFAULT_RETRY_COOLDOWN_MS = 15_000;
@@ -48,11 +48,12 @@ export function createResilientStorage(chrome, {
   onStateChange = null,
   logger = console,
 } = {}) {
-  const memory = new Map();
-  const dirtyKeys = new Set();
-  const deletedKeys = new Set();
+  const pendingSets = new Map();
+  const pendingDeletes = new Set();
+  const keySeq = new Map();
   const excludedMirror = new Set(excludeFromSessionMirror);
 
+  let opSeq = 0;
   let degraded = false;
   let writeDegraded = false;
   let degradedSince = null;
@@ -61,7 +62,8 @@ export function createResilientStorage(chrome, {
   let consecutiveFailures = 0;
   let nextRetryAt = 0;
   let lastError = null;
-  let hydratedFromSession = false;
+  let hydratePromise = null;
+  let hydrated = false;
   let sessionMirrorActive = false;
   let recoveryInFlight = null;
 
@@ -69,8 +71,9 @@ export function createResilientStorage(chrome, {
     && typeof chrome?.storage?.local?.set === 'function';
   const hasSession = () => typeof chrome?.storage?.session?.get === 'function'
     && typeof chrome?.storage?.session?.set === 'function';
+  const hasPendingMutations = () => pendingSets.size > 0 || pendingDeletes.size > 0;
 
-  function buildHealth() {
+  function getHealth() {
     const backend = !degraded
       ? 'local'
       : (hasSession() ? 'memory+session' : 'memory');
@@ -86,32 +89,16 @@ export function createResilientStorage(chrome, {
       recoveredAt,
       consecutiveFailures,
       nextRetryAt: degraded ? nextRetryAt : null,
-      pendingSyncKeys: dirtyKeys.size + deletedKeys.size,
+      pendingSyncKeys: pendingSets.size + pendingDeletes.size,
       lastError,
       warning,
-    };
-  }
-
-  function buildDiagnostic() {
-    if (!degraded) return null;
-    const h = buildHealth();
-    return {
-      status: h.status,
-      degraded: true,
-      backend: h.backend,
-      degradedSince: h.degradedSince,
-      consecutiveFailures: h.consecutiveFailures,
-      nextRetryAt: h.nextRetryAt,
-      pendingSyncKeys: h.pendingSyncKeys,
-      lastError: h.lastError,
-      warning: h.warning,
     };
   }
 
   function notifyChange() {
     if (typeof onStateChange !== 'function') return;
     try {
-      onStateChange(buildHealth());
+      onStateChange(getHealth());
     } catch {
       // Diagnostic listeners must never break storage operations.
     }
@@ -155,151 +142,174 @@ export function createResilientStorage(chrome, {
   }
 
   function markRecovered() {
-    if (!degraded) return;
-    degraded = false;
-    writeDegraded = false;
-    degradedSince = null;
-    consecutiveFailures = 0;
-    nextRetryAt = 0;
-    lastError = null;
-    recoveredAt = now();
-    logger?.info?.('[beat-browser] chrome.storage.local recovered from fallback mode.');
+    if (degraded) {
+      degraded = false;
+      writeDegraded = false;
+      degradedSince = null;
+      consecutiveFailures = 0;
+      nextRetryAt = 0;
+      lastError = null;
+      recoveredAt = now();
+      logger?.info?.('[beat-browser] chrome.storage.local recovered from fallback mode.');
+      notifyChange();
+    }
     void clearSessionMirror();
-    notifyChange();
   }
 
-  async function hydrateSessionMirror() {
-    if (hydratedFromSession || !hasSession()) return;
-    hydratedFromSession = true;
-    try {
-      const result = await chrome.storage.session.get(sessionMirrorKey);
-      const saved = result?.[sessionMirrorKey];
-      if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return;
-      for (const [key, value] of Object.entries(saved)) {
-        if (!memory.has(key) && !deletedKeys.has(key)) {
-          memory.set(key, cloneValue(value));
-          dirtyKeys.add(key);
+  async function ensureHydrated() {
+    if (hydrated) return;
+    if (hydratePromise) return hydratePromise;
+    hydratePromise = (async () => {
+      if (!hasSession()) { hydrated = true; return; }
+      try {
+        const result = await chrome.storage.session.get(sessionMirrorKey);
+        const saved = result?.[sessionMirrorKey];
+        if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return;
+        const sets = saved.sets && typeof saved.sets === 'object' && !Array.isArray(saved.sets) ? saved.sets : {};
+        const deletes = Array.isArray(saved.deletes) ? saved.deletes : [];
+        let loaded = false;
+        for (const key of deletes) {
+          if (typeof key !== 'string' || keySeq.has(key)) continue;
+          pendingDeletes.add(key);
+          pendingSets.delete(key);
+          keySeq.set(key, ++opSeq);
+          loaded = true;
         }
+        for (const [key, value] of Object.entries(sets)) {
+          if (value === undefined || keySeq.has(key)) continue;
+          pendingSets.set(key, cloneValue(value));
+          pendingDeletes.delete(key);
+          keySeq.set(key, ++opSeq);
+          loaded = true;
+        }
+        if (loaded) sessionMirrorActive = true;
+      } catch {
+        // In-memory fallback stays active even when session storage is unavailable.
+      } finally {
+        hydrated = true;
       }
-      sessionMirrorActive = true;
-    } catch {
-      // In-memory fallback stays active even when session storage is unavailable.
-    }
+    })();
+    return hydratePromise;
   }
 
   async function syncSessionMirror() {
     if (!hasSession()) return;
-    const mirror = {};
-    for (const [key, value] of memory.entries()) {
-      if (excludedMirror.has(key)) continue;
-      mirror[key] = cloneValue(value);
+    const sets = {};
+    for (const [key, value] of pendingSets.entries()) {
+      if (!excludedMirror.has(key)) sets[key] = cloneValue(value);
+    }
+    const deletes = [...pendingDeletes].filter((key) => !excludedMirror.has(key));
+    if (!Object.keys(sets).length && !deletes.length) {
+      await clearSessionMirror();
+      return;
     }
     try {
-      await chrome.storage.session.set({ [sessionMirrorKey]: mirror });
+      await chrome.storage.session.set({ [sessionMirrorKey]: { sets, deletes } });
       sessionMirrorActive = true;
     } catch {
       // Session storage quota or availability errors must not abort fallback writes.
     }
   }
 
-  function readFromMemory(keys) {
+  function recordPendingSet(entries) {
+    const ver = ++opSeq;
+    for (const [key, value] of entries) {
+      pendingSets.set(key, cloneValue(value));
+      pendingDeletes.delete(key);
+      keySeq.set(key, ver);
+    }
+    return ver;
+  }
+
+  function recordPendingDelete(keys) {
+    const ver = ++opSeq;
+    for (const key of keys) {
+      pendingDeletes.add(key);
+      pendingSets.delete(key);
+      keySeq.set(key, ver);
+    }
+    return ver;
+  }
+
+  function overlayResult(base, keys) {
+    const out = base && typeof base === 'object' ? { ...base } : {};
     if (keys === null || keys === undefined) {
-      const out = {};
-      for (const [key, value] of memory.entries()) {
-        out[key] = cloneValue(value);
-      }
+      for (const key of pendingDeletes) delete out[key];
+      for (const [key, value] of pendingSets.entries()) out[key] = cloneValue(value);
       return out;
     }
     if (typeof keys === 'string') {
-      return memory.has(keys) ? { [keys]: cloneValue(memory.get(keys)) } : {};
+      if (pendingDeletes.has(keys)) delete out[keys];
+      else if (pendingSets.has(keys)) out[keys] = cloneValue(pendingSets.get(keys));
+      return out;
     }
     if (Array.isArray(keys)) {
-      const out = {};
       for (const key of keys) {
-        if (typeof key === 'string' && memory.has(key)) {
-          out[key] = cloneValue(memory.get(key));
-        }
+        if (typeof key !== 'string') continue;
+        if (pendingDeletes.has(key)) delete out[key];
+        else if (pendingSets.has(key)) out[key] = cloneValue(pendingSets.get(key));
       }
       return out;
     }
     if (typeof keys === 'object') {
-      const out = {};
       for (const [key, fallback] of Object.entries(keys)) {
-        out[key] = memory.has(key) ? cloneValue(memory.get(key)) : cloneValue(fallback);
+        if (pendingDeletes.has(key)) out[key] = cloneValue(fallback);
+        else if (pendingSets.has(key)) out[key] = cloneValue(pendingSets.get(key));
+        else if (!Object.hasOwn(out, key)) out[key] = cloneValue(fallback);
       }
       return out;
     }
-    return {};
-  }
-
-  function mergeIntoMemory(obj, keys) {
-    if (!obj || typeof obj !== 'object') return;
-    const defaults = keys && typeof keys === 'object' && !Array.isArray(keys) ? keys : null;
-    for (const [key, value] of Object.entries(obj)) {
-      if (dirtyKeys.has(key) || deletedKeys.has(key)) continue;
-      if (defaults && Object.hasOwn(defaults, key) && value === defaults[key] && !memory.has(key)) continue;
-      memory.set(key, cloneValue(value));
-    }
-  }
-
-  function applyLocalMutationToMemory(items) {
-    for (const [key, value] of Object.entries(items)) {
-      if (value === undefined) continue;
-      memory.set(key, cloneValue(value));
-      deletedKeys.delete(key);
-    }
-  }
-
-  function applyLocalRemovalToMemory(keys) {
-    const list = Array.isArray(keys) ? keys : [keys];
-    for (const key of list) {
-      if (typeof key !== 'string') continue;
-      memory.delete(key);
-      dirtyKeys.delete(key);
-    }
+    return out;
   }
 
   async function flushPendingToLocal({ timeoutMs } = {}) {
     if (!hasLocal()) return false;
-    if (deletedKeys.size > 0 && typeof chrome.storage.local.remove === 'function') {
-      const toRemove = [...deletedKeys];
-      await withOptionalTimeout(
-        chrome.storage.local.remove(toRemove),
-        timeoutMs,
-        'chrome.storage.local.remove',
-      );
-      for (const key of toRemove) deletedKeys.delete(key);
-    }
-    if (dirtyKeys.size > 0) {
-      const payload = {};
-      for (const key of dirtyKeys) {
-        if (memory.has(key)) payload[key] = cloneValue(memory.get(key));
+    while (hasPendingMutations()) {
+      if (pendingDeletes.size > 0) {
+        if (typeof chrome.storage.local.remove !== 'function') {
+          throw new Error('chrome.storage.local.remove is unavailable');
+        }
+        const batch = [...pendingDeletes];
+        const snapSeq = new Map(batch.map((key) => [key, keySeq.get(key)]));
+        await withOptionalTimeout(
+          chrome.storage.local.remove(batch),
+          timeoutMs,
+          'chrome.storage.local.remove',
+        );
+        for (const key of batch) {
+          if (keySeq.get(key) === snapSeq.get(key)) pendingDeletes.delete(key);
+        }
       }
-      if (Object.keys(payload).length > 0) {
+      if (pendingSets.size > 0) {
+        const entries = [...pendingSets.entries()];
+        const snapSeq = new Map(entries.map(([key]) => [key, keySeq.get(key)]));
+        const payload = Object.fromEntries(entries.map(([key, value]) => [key, cloneValue(value)]));
         await withOptionalTimeout(
           chrome.storage.local.set(payload),
           timeoutMs,
           'chrome.storage.local.set',
         );
+        for (const [key] of entries) {
+          if (keySeq.get(key) === snapSeq.get(key)) pendingSets.delete(key);
+        }
       }
-      for (const key of Object.keys(payload)) dirtyKeys.delete(key);
     }
     return true;
   }
 
   async function probeRecovery({ timeoutMs, force = false } = {}) {
-    if (!degraded) return true;
-    if (!force && now() < nextRetryAt) return false;
+    if (!hydrated) await ensureHydrated();
+    if (!degraded && !hasPendingMutations()) return true;
+    if (degraded && !force && now() < nextRetryAt) return false;
     if (!hasLocal()) {
-      markDegraded(new Error('chrome.storage.local is unavailable'), { isWrite: writeDegraded });
+      markDegraded(new Error('chrome.storage.local is unavailable'), { isWrite: writeDegraded || hasPendingMutations() });
       return false;
     }
     if (recoveryInFlight) return recoveryInFlight;
 
     recoveryInFlight = (async () => {
       try {
-        const hadPendingMutations = dirtyKeys.size > 0 || deletedKeys.size > 0;
-        if (hadPendingMutations) {
+        if (hasPendingMutations()) {
           await flushPendingToLocal({ timeoutMs });
           markRecovered();
           return true;
@@ -317,7 +327,7 @@ export function createResilientStorage(chrome, {
         markRecovered();
         return true;
       } catch (error) {
-        markDegraded(error, { isWrite: writeDegraded || dirtyKeys.size > 0 || deletedKeys.size > 0 });
+        markDegraded(error, { isWrite: writeDegraded || hasPendingMutations() });
         return false;
       } finally {
         recoveryInFlight = null;
@@ -327,24 +337,19 @@ export function createResilientStorage(chrome, {
   }
 
   async function get(keys = null, { timeoutMs } = {}) {
+    if (!hydrated) await ensureHydrated();
     if (!hasLocal()) {
       markDegraded(new Error('chrome.storage.local is unavailable'));
-      await hydrateSessionMirror();
-      return readFromMemory(keys);
+      return overlayResult({}, keys);
     }
 
-    if (degraded) {
-      if (now() >= nextRetryAt) {
-        const recovered = await probeRecovery({ timeoutMs });
-        if (!recovered) {
-          await hydrateSessionMirror();
-          return readFromMemory(keys);
-        }
-      } else {
-        await hydrateSessionMirror();
-        return readFromMemory(keys);
-      }
+    if (!degraded && hasPendingMutations()) {
+      await probeRecovery({ timeoutMs, force: true });
+    } else if (degraded && now() >= nextRetryAt) {
+      await probeRecovery({ timeoutMs });
     }
+
+    if (degraded) return overlayResult({}, keys);
 
     try {
       const result = await withOptionalTimeout(
@@ -352,13 +357,10 @@ export function createResilientStorage(chrome, {
         timeoutMs,
         'chrome.storage.local.get',
       );
-      const safe = result && typeof result === 'object' ? result : {};
-      mergeIntoMemory(safe, keys);
-      return safe;
+      return overlayResult(result, keys);
     } catch (error) {
       markDegraded(error, { isWrite: false });
-      await hydrateSessionMirror();
-      return readFromMemory(keys);
+      return overlayResult({}, keys);
     }
   }
 
@@ -366,38 +368,45 @@ export function createResilientStorage(chrome, {
     if (!items || typeof items !== 'object') return;
     const entries = Object.entries(items).filter(([, value]) => value !== undefined);
     if (!entries.length) return;
-    const normalized = Object.fromEntries(entries.map(([k, v]) => [k, cloneValue(v)]));
+    if (!hydrated) await ensureHydrated();
 
     if (!hasLocal()) {
-      applyLocalMutationToMemory(normalized);
-      for (const key of Object.keys(normalized)) dirtyKeys.add(key);
+      recordPendingSet(entries);
       markDegraded(new Error('chrome.storage.local is unavailable'), { isWrite: true });
       await syncSessionMirror();
       return;
     }
 
-    if (degraded) {
-      applyLocalMutationToMemory(normalized);
-      for (const key of Object.keys(normalized)) dirtyKeys.add(key);
-      if (now() >= nextRetryAt) {
-        const recovered = await probeRecovery({ timeoutMs });
-        if (recovered) return;
+    if (degraded || recoveryInFlight || hasPendingMutations()) {
+      recordPendingSet(entries);
+      if (recoveryInFlight) await recoveryInFlight;
+      if (hasPendingMutations() && (!degraded || now() >= nextRetryAt)) {
+        const recovered = await probeRecovery({ timeoutMs, force: !degraded });
+        if (recovered && !hasPendingMutations()) return;
       }
-      await syncSessionMirror();
+      if (hasPendingMutations()) await syncSessionMirror();
       return;
     }
 
+    const ver = ++opSeq;
+    const normalized = {};
+    for (const [key, value] of entries) {
+      keySeq.set(key, ver);
+      normalized[key] = cloneValue(value);
+    }
     try {
       await withOptionalTimeout(
         chrome.storage.local.set(normalized),
         timeoutMs,
         'chrome.storage.local.set',
       );
-      applyLocalMutationToMemory(normalized);
-      for (const key of Object.keys(normalized)) dirtyKeys.delete(key);
     } catch (error) {
-      applyLocalMutationToMemory(normalized);
-      for (const key of Object.keys(normalized)) dirtyKeys.add(key);
+      for (const [key, value] of entries) {
+        if (keySeq.get(key) === ver) {
+          pendingSets.set(key, cloneValue(value));
+          pendingDeletes.delete(key);
+        }
+      }
       markDegraded(error, { isWrite: true });
       await syncSessionMirror();
     }
@@ -406,37 +415,41 @@ export function createResilientStorage(chrome, {
   async function remove(keys, { timeoutMs } = {}) {
     const list = (Array.isArray(keys) ? keys : [keys]).filter((key) => typeof key === 'string');
     if (!list.length) return;
+    if (!hydrated) await ensureHydrated();
 
     if (!hasLocal() || typeof chrome.storage.local.remove !== 'function') {
-      applyLocalRemovalToMemory(list);
-      for (const key of list) deletedKeys.add(key);
+      recordPendingDelete(list);
       markDegraded(new Error('chrome.storage.local.remove is unavailable'), { isWrite: true });
       await syncSessionMirror();
       return;
     }
 
-    if (degraded) {
-      applyLocalRemovalToMemory(list);
-      for (const key of list) deletedKeys.add(key);
-      if (now() >= nextRetryAt) {
-        const recovered = await probeRecovery({ timeoutMs });
-        if (recovered) return;
+    if (degraded || recoveryInFlight || hasPendingMutations()) {
+      recordPendingDelete(list);
+      if (recoveryInFlight) await recoveryInFlight;
+      if (hasPendingMutations() && (!degraded || now() >= nextRetryAt)) {
+        const recovered = await probeRecovery({ timeoutMs, force: !degraded });
+        if (recovered && !hasPendingMutations()) return;
       }
-      await syncSessionMirror();
+      if (hasPendingMutations()) await syncSessionMirror();
       return;
     }
 
+    const ver = ++opSeq;
+    for (const key of list) keySeq.set(key, ver);
     try {
       await withOptionalTimeout(
         chrome.storage.local.remove(list),
         timeoutMs,
         'chrome.storage.local.remove',
       );
-      applyLocalRemovalToMemory(list);
-      for (const key of list) deletedKeys.delete(key);
     } catch (error) {
-      applyLocalRemovalToMemory(list);
-      for (const key of list) deletedKeys.add(key);
+      for (const key of list) {
+        if (keySeq.get(key) === ver) {
+          pendingDeletes.add(key);
+          pendingSets.delete(key);
+        }
+      }
       markDegraded(error, { isWrite: true });
       await syncSessionMirror();
     }
@@ -448,7 +461,7 @@ export function createResilientStorage(chrome, {
     remove,
     probeRecovery,
     isDegraded: () => degraded,
-    getHealth: buildHealth,
-    getDiagnostic: buildDiagnostic,
+    hasPending: (key) => pendingSets.has(key) || pendingDeletes.has(key),
+    getHealth,
   };
 }

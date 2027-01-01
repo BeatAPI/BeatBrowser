@@ -16,6 +16,7 @@ test('closing a tab cleans only its state and emits tab_closed even with unrelat
   const emitted = [], marks = [];
   const context = vm.createContext({
     chrome:{tabs:{onRemoved:{addListener(fn){listener=fn;}}},storage:{local:area(local),session:area(session)}},
+    localStore:area(local),
     labelKey:id=>`label:${id}`,frameSnapKey:id=>`frames:${id}`,REG_PREFIX:'registry:',
     noteMarked:async(...args)=>marks.push(args),emit:(...args)=>emitted.push(args),
   });

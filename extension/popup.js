@@ -112,11 +112,13 @@ function refreshMark() {
 }
 refreshMark();
 
+const reportStorageFailure = () => showMessage(t('Could not save setting. Free disk space or reload BeatBrowser.'), true);
+
 markbtn.onclick = () => {
   chrome.storage.local.get('markDisabled', (res = {}) => {
-    void chrome.runtime.lastError;
+    if (chrome.runtime.lastError) return reportStorageFailure();
     chrome.storage.local.set({ markDisabled: !res.markDisabled }, () => {
-      void chrome.runtime.lastError;
+      if (chrome.runtime.lastError) return reportStorageFailure();
       chrome.runtime.sendMessage({ __hcPopup: 'markSync' }, () => refreshMark());
     });
   });
@@ -124,18 +126,24 @@ markbtn.onclick = () => {
 
 l2btn.onclick = () => {
   chrome.storage.local.get('l2Disabled', (res = {}) => {
-    void chrome.runtime.lastError;
+    if (chrome.runtime.lastError) return reportStorageFailure();
     const turningOff = !res.l2Disabled;
     if (turningOff) {
       chrome.runtime.sendMessage({ __hcPopup: 'detachAll' }, () => {
         chrome.storage.local.set({ l2Disabled: true }, () => {
-          void chrome.runtime.lastError;
+          if (chrome.runtime.lastError) {
+            renderL2(true);
+            return reportStorageFailure();
+          }
           renderL2(false);
         });
       });
     } else {
       chrome.storage.local.set({ l2Disabled: false }, () => {
-        void chrome.runtime.lastError;
+        if (chrome.runtime.lastError) {
+          renderL2(false);
+          return reportStorageFailure();
+        }
         renderL2(true);
       });
     }

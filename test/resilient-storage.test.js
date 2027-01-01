@@ -1,5 +1,5 @@
-// [INPUT] Synthetic Chrome storage areas, TaskSpace/dispatcher harnesses and local bridge.
-// [OUTPUT] Regression checks for LevelDB IO error fallback, bounded cooldown and self-healing recovery.
+// [INPUT] Synthetic Chrome storage areas, TaskSpace/dispatcher harnesses, popup DOM and local bridge.
+// [OUTPUT] Regression checks for LevelDB IO fallback, concurrent flush safety, restart replay, archive preservation and popup failure reporting.
 // [POS] Storage resilience unit and integration tests. [PROTOCOL] No real browser profile or disk mutation.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -23,12 +23,14 @@ function createMockChrome({
   failLocalGet = false,
   failLocalSet = false,
   failLocalRemove = false,
+  failSessionSet = false,
+  failSessionRemove = false,
   withSession = true,
 } = {}) {
   const local = structuredClone(initialLocal);
   const session = structuredClone(initialSession);
   const counts = { localGet: 0, localSet: 0, localRemove: 0, sessionGet: 0, sessionSet: 0, sessionRemove: 0 };
-  const control = { failLocalGet, failLocalSet, failLocalRemove };
+  const control = { failLocalGet, failLocalSet, failLocalRemove, failSessionSet, failSessionRemove, onLocalSet: null };
 
   const readArea = (store, keys) => {
     if (keys === null || keys === undefined) return structuredClone(store);
@@ -55,6 +57,7 @@ function createMockChrome({
       },
       async set(items) {
         counts.localSet += 1;
+        if (control.onLocalSet) await control.onLocalSet(items);
         if (control.failLocalSet) throw new Error(LEVELDB_IO_ERROR);
         Object.assign(local, structuredClone(items));
       },
@@ -74,10 +77,12 @@ function createMockChrome({
       },
       async set(items) {
         counts.sessionSet += 1;
+        if (control.failSessionSet) throw new Error('Session quota exceeded');
         Object.assign(session, structuredClone(items));
       },
       async remove(keys) {
         counts.sessionRemove += 1;
+        if (control.failSessionRemove) throw new Error('Session remove failed');
         for (const k of (Array.isArray(keys) ? keys : [keys])) delete session[k];
       },
     };
@@ -86,7 +91,7 @@ function createMockChrome({
   return { chrome: { storage }, local, session, counts, control };
 }
 
-test('healthy chrome.storage.local preserves exact native behavior without touching session storage', async () => {
+test('healthy chrome.storage.local preserves exact native behavior without writing to session storage', async () => {
   const mock = createMockChrome({ initialLocal: { activeTabId: 7 } });
   const logs = [];
   const store = createResilientStorage(mock.chrome, {
@@ -98,19 +103,17 @@ test('healthy chrome.storage.local preserves exact native behavior without touch
   assert.deepEqual(await store.get(['agentTab:s1', 'ownTabs:s1']), { 'agentTab:s1': 7, 'ownTabs:s1': [7] });
   await store.remove('agentTab:s1');
   assert.deepEqual(await store.get('agentTab:s1'), {});
-  assert.equal(mock.counts.sessionGet, 0);
   assert.equal(mock.counts.sessionSet, 0);
   assert.deepEqual(mock.session, {});
   assert.equal(store.isDegraded(), false);
-  assert.equal(store.getDiagnostic(), null);
   assert.equal(store.getHealth().status, 'ok');
   assert.equal(store.getHealth().backend, 'local');
   assert.deepEqual(logs, []);
 });
 
-test('transient LevelDB IO errors fall back to memory+session, honor bounded cooldown without log spam, and auto-recover', async () => {
+test('transient LevelDB IO errors fall back to pending delta overlay, honor bounded cooldown without log spam, and auto-recover', async () => {
   let now = 10_000;
-  const mock = createMockChrome({ initialLocal: { existing: 'ok' }, failLocalSet: true, failLocalRemove: true });
+  const mock = createMockChrome({ initialLocal: { existing: 'ok', untouched: 'keep' }, failLocalSet: true, failLocalRemove: true });
   const logs = [];
   const transitions = [];
   const store = createResilientStorage(mock.chrome, {
@@ -121,8 +124,8 @@ test('transient LevelDB IO errors fall back to memory+session, honor bounded coo
     logger: { warn: m => logs.push(['warn', m]), info: m => logs.push(['info', m]) },
   });
 
-  // Prime memory with an existing key while reads still work.
-  assert.deepEqual(await store.get('existing'), { existing: 'ok' });
+  // Reading untouched healthy keys does not mirror them into pending state.
+  assert.deepEqual(await store.get(['existing', 'untouched']), { existing: 'ok', untouched: 'keep' });
 
   // Disk-full LevelDB write error triggers degraded fallback.
   await store.set({ activeTabId: 12, 'agentTab:a': 12 });
@@ -135,13 +138,11 @@ test('transient LevelDB IO errors fall back to memory+session, honor bounded coo
   assert.match(transitions[0].lastError, /NewWritableFile::8/);
   assert.equal(transitions[0].pendingSyncKeys, 2);
 
-  // Fallback reads return the latest written values and session mirror holds them.
-  assert.deepEqual(await store.get(['activeTabId', 'agentTab:a', 'existing']), {
-    activeTabId: 12,
-    'agentTab:a': 12,
-    existing: 'ok',
+  // Session mirror stores only pending sets/deletes, never full-cache copies.
+  assert.deepEqual(mock.session.__beatLocalFallback, {
+    sets: { activeTabId: 12, 'agentTab:a': 12 },
+    deletes: [],
   });
-  assert.equal(mock.session.__beatLocalFallback.activeTabId, 12);
 
   // Calls inside cooldown must NOT hammer chrome.storage.local or spam logs.
   const localSetsBeforeCooldown = mock.counts.localSet;
@@ -152,6 +153,7 @@ test('transient LevelDB IO errors fall back to memory+session, honor bounded coo
   assert.equal(logs.length, 1);
   assert.deepEqual(await store.get('existing'), {});
   assert.deepEqual(await store.get('tabLabel:12'), { 'tabLabel:12': 'inbox' });
+  assert.deepEqual(mock.session.__beatLocalFallback.deletes, ['existing']);
 
   // First retry after cooldown fails -> exponential backoff (2000ms), still no log spam.
   now += 500;
@@ -174,13 +176,12 @@ test('transient LevelDB IO errors fall back to memory+session, honor bounded coo
   assert.equal(store.getHealth().nextRetryAt, now + 4_000);
   assert.equal(logs.length, 1);
 
-  // Disk space returns -> next cooldown probe flushes dirty keys and removals and recovers cleanly.
+  // Disk space returns -> next cooldown probe flushes only pending sets/deletes and recovers cleanly.
   mock.control.failLocalSet = false;
   mock.control.failLocalRemove = false;
   now += 4_000;
   assert.equal(await store.probeRecovery(), true);
   assert.equal(store.isDegraded(), false);
-  assert.equal(store.getDiagnostic(), null);
   assert.equal(store.getHealth().status, 'ok');
   assert.equal(store.getHealth().recoveredAt, now);
   assert.equal(store.getHealth().pendingSyncKeys, 0);
@@ -188,11 +189,101 @@ test('transient LevelDB IO errors fall back to memory+session, honor bounded coo
   assert.equal(mock.local['agentTab:a'], 12);
   assert.equal(mock.local['tabLabel:12'], 'inbox');
   assert.equal(mock.local.existing, undefined);
+  assert.equal(mock.local.untouched, 'keep');
   assert.equal(mock.session.__beatLocalFallback, undefined);
   assert.equal(logs.length, 2);
   assert.equal(logs[1][0], 'info');
   assert.equal(transitions.length, 2);
   assert.equal(transitions[1].status, 'ok');
+});
+
+test('concurrent writes and removals landing during recovery flush are never lost or prematurely marked clean', async () => {
+  let now = 10_000;
+  const mock = createMockChrome({ failLocalSet: true, failLocalRemove: true });
+  const store = createResilientStorage(mock.chrome, {
+    now: () => now,
+    retryCooldownMs: 1_000,
+    logger: { warn: () => {}, info: () => {} },
+  });
+
+  // Queue initial tab 1 write while degraded.
+  await store.set({ activeTabId: 1, staleKey: 'a' });
+  assert.equal(store.isDegraded(), true);
+
+  // Disk recovers, but the first flush write pauses mid-flight while a concurrent write sets tab 2
+  // and removes staleKey.
+  mock.control.failLocalSet = false;
+  mock.control.failLocalRemove = false;
+  let releaseFirstFlush;
+  let firstFlushStarted;
+  const firstFlushGate = new Promise(resolve => { firstFlushStarted = resolve; });
+  let intercepted = false;
+  mock.control.onLocalSet = async items => {
+    if (!intercepted && items.activeTabId === 1) {
+      intercepted = true;
+      firstFlushStarted();
+      await new Promise(resolve => { releaseFirstFlush = resolve; });
+    }
+  };
+
+  now += 1_000;
+  const recovery = store.probeRecovery();
+  await firstFlushGate;
+
+  // Concurrent write (tab 2) and removal arrive while tab 1 is still being written to chrome.storage.local.
+  const concurrentWrite = store.set({ activeTabId: 2 });
+  const concurrentRemove = store.remove('staleKey');
+  releaseFirstFlush();
+
+  await Promise.all([recovery, concurrentWrite, concurrentRemove]);
+
+  assert.equal(store.isDegraded(), false);
+  assert.equal(store.getHealth().status, 'ok');
+  assert.equal(store.getHealth().pendingSyncKeys, 0);
+  assert.equal(mock.local.activeTabId, 2);
+  assert.equal(mock.local.staleKey, undefined);
+  assert.deepEqual(await store.get(['activeTabId', 'staleKey']), { activeTabId: 2 });
+});
+
+test('worker restart replays both pending sets and pending deletes even when disk recovered before restart', async () => {
+  let now = 1_000;
+  const mock = createMockChrome({
+    initialLocal: { keepKey: 'from-disk', removeMe: 'old', overwriteMe: 'old' },
+    failLocalSet: true,
+    failLocalRemove: true,
+  });
+  const first = createResilientStorage(mock.chrome, {
+    now: () => now,
+    retryCooldownMs: 5_000,
+    logger: { warn: () => {}, info: () => {} },
+  });
+
+  await first.set({ overwriteMe: 'new', addedKey: 42 });
+  await first.remove('removeMe');
+  assert.equal(first.isDegraded(), true);
+  assert.deepEqual(mock.session.__beatLocalFallback, {
+    sets: { overwriteMe: 'new', addedKey: 42 },
+    deletes: ['removeMe'],
+  });
+
+  // Disk recovers while the service worker is suspended; local still holds untouched keepKey.
+  mock.control.failLocalSet = false;
+  mock.control.failLocalRemove = false;
+  mock.local.keepKey = 'updated-on-disk';
+
+  // Fresh worker instance starts healthy and must replay pending sets & deletes without clobbering keepKey.
+  const second = createResilientStorage(mock.chrome, {
+    now: () => now,
+    retryCooldownMs: 5_000,
+    logger: { warn: () => {}, info: () => {} },
+  });
+  const got = await second.get(null);
+  assert.deepEqual(got, { keepKey: 'updated-on-disk', overwriteMe: 'new', addedKey: 42 });
+  assert.equal(mock.local.removeMe, undefined);
+  assert.equal(mock.local.overwriteMe, 'new');
+  assert.equal(mock.local.addedKey, 42);
+  assert.equal(mock.local.keepKey, 'updated-on-disk');
+  assert.equal(mock.session.__beatLocalFallback, undefined);
 });
 
 test('write degradation is not falsely cleared by read-only checks while writes still fail', async () => {
@@ -204,68 +295,33 @@ test('write degradation is not falsely cleared by read-only checks while writes 
     logger: { warn: () => {}, info: () => {} },
   });
 
-  // Trigger write failure then remove the key so no pending dirty keys remain,
-  // while writeDegraded is still true and chrome.storage.local.set still throws.
   await store.set({ tempKey: 'v1' });
   assert.equal(store.isDegraded(), true);
-  mock.control.failLocalRemove = false;
-
-  // Simulate another instance where a read succeeds during cooldown expiry while set still fails.
   now += 1_000;
   const val = await store.get('tempKey');
   assert.deepEqual(val, { tempKey: 'v1' });
   assert.equal(store.isDegraded(), true);
 });
 
-test('worker restart during degraded period hydrates fallback state from chrome.storage.session', async () => {
-  let now = 1_000;
-  const mock = createMockChrome({ failLocalGet: true, failLocalSet: true, failLocalRemove: true });
-  const first = createResilientStorage(mock.chrome, {
-    now: () => now,
-    retryCooldownMs: 5_000,
-    logger: { warn: () => {}, info: () => {} },
-  });
-
-  await first.set({ activeTabId: 42, 'agentTab:bot': 42, 'ownTabs:bot': [42] });
-  assert.equal(first.isDegraded(), true);
-
-  // Simulate MV3 service worker suspension/restart with fresh memory but surviving session storage.
-  const second = createResilientStorage(mock.chrome, {
-    now: () => now,
-    retryCooldownMs: 5_000,
-    logger: { warn: () => {}, info: () => {} },
-  });
-  assert.deepEqual(await second.get('activeTabId'), { activeTabId: 42 });
-  assert.deepEqual(await second.get('agentTab:bot'), { 'agentTab:bot': 42 });
-  assert.equal(second.isDegraded(), true);
-
-  // Once local storage recovers, hydrated keys flush back to chrome.storage.local.
-  mock.control.failLocalGet = false;
-  mock.control.failLocalSet = false;
-  mock.control.failLocalRemove = false;
-  now += 5_000;
-  assert.equal(await second.probeRecovery(), true);
-  assert.equal(mock.local.activeTabId, 42);
-  assert.equal(mock.local['agentTab:bot'], 42);
-  assert.deepEqual(mock.local['ownTabs:bot'], [42]);
-});
-
-function createIntegratedHarness({ failLocal = true } = {}) {
+function createIntegratedHarness({ initialLocal = {}, initialSession = {}, failLocal = true, initialTabs = [] } = {}) {
   let now = 10_000;
   let nextTabId = 20;
   let nextWindowId = 100;
-  const tabs = new Map();
+  const tabs = new Map(initialTabs.map(t => [t.id, { ...t }]));
   const held = new Set();
   const mock = createMockChrome({
+    initialLocal,
+    initialSession,
     failLocalGet: failLocal,
     failLocalSet: failLocal,
     failLocalRemove: failLocal,
   });
-  const localStore = createResilientStorage(mock.chrome, {
+  const makeLocalStore = () => createResilientStorage(mock.chrome, {
     now: () => now,
     retryCooldownMs: 2_000,
     logger: { warn: () => {}, info: () => {} },
   });
+  let localStore = makeLocalStore();
 
   const chrome = {
     storage: mock.chrome.storage,
@@ -330,60 +386,140 @@ function createIntegratedHarness({ failLocal = true } = {}) {
     screenshot: async () => ({ dataUrl: 'data:image/jpeg;base64,AAAA', scale: 0.6 }),
   };
 
-  const spaces = createSpaces(chrome, cdp, { now: () => now, storage: localStore });
+  let spaces = createSpaces(chrome, cdp, { now: () => now, storage: localStore });
 
-  // Run the real extension command dispatcher + slot helpers from extension/background.js.
-  const source = readFileSync(new URL('../extension/background.js', import.meta.url), 'utf8');
-  const block = (start, end) => source.slice(source.indexOf(start), source.indexOf(end));
-  const ignored = async () => '';
-  let lastReply = null;
-  const dispatch = vm.runInNewContext([
-    block('const NO_SLOT_CMDS', 'const BATCHABLE'),
-    block('const SLOT_PREFIX', 'const LIVE_SIDS'),
-    block('async function guardCreds(', 'const seenKey'),
-    block('const HANDLERS =', 'const sleep ='),
-    'onMessage',
-  ].join('\n'), {
-    chrome,
-    localStore,
-    taskSpaces: spaces,
-    readBudget: createReadBudget(),
-    err: (code, message) => Object.assign(new Error(message), { code }),
-    intentKey: sid => `intent:${sid}`,
-    noteSession: ignored,
-    syncMark: ignored,
-    actText: ignored,
-    coachNote: ignored,
-    multiLineNote: ignored,
-    driftNote: ignored,
-    waitForReady: ignored,
-    markNavigated: ignored,
-    veilMarks: async () => false,
-    ensureContent: async () => {},
-    CRED_URL,
-    redactCreds,
-    snapshotAll: async id => ({ snapshotId: 's1', text: `Snapshot for tab ${id}` }),
-    toContent: async (id, payload) => {
-      if (payload.__hc === 'payGuard') return { blocked: null };
-      return { text: `${payload.__hc} ok on tab ${id}` };
-    },
-    cdp,
-    reply: (_id, ok, data) => { lastReply = { ok, data }; },
-  });
-
-  return {
-    mock,
-    localStore,
-    chrome,
-    spaces,
-    advance: ms => { now += ms; },
-    async send(cmd, params = {}, sid = 'session-1', tabId = params.tabId) {
+  const buildDispatcher = (curSpaces, curLocalStore) => {
+    const source = readFileSync(new URL('../extension/background.js', import.meta.url), 'utf8');
+    const block = (start, end) => source.slice(source.indexOf(start), source.indexOf(end));
+    const ignored = async () => '';
+    let lastReply = null;
+    const dispatch = vm.runInNewContext([
+      block('const NO_SLOT_CMDS', 'const BATCHABLE'),
+      block('const SLOT_PREFIX', 'const LIVE_SIDS'),
+      block('async function guardCreds(', 'const seenKey'),
+      block('const HANDLERS =', 'const sleep ='),
+      'onMessage',
+    ].join('\n'), {
+      chrome,
+      localStore: curLocalStore,
+      taskSpaces: curSpaces,
+      readBudget: createReadBudget(),
+      err: (code, message) => Object.assign(new Error(message), { code }),
+      intentKey: sid => `intent:${sid}`,
+      noteSession: ignored,
+      syncMark: ignored,
+      actText: ignored,
+      coachNote: ignored,
+      multiLineNote: ignored,
+      driftNote: ignored,
+      waitForReady: ignored,
+      markNavigated: ignored,
+      veilMarks: async () => false,
+      ensureContent: async () => {},
+      CRED_URL,
+      redactCreds,
+      snapshotAll: async id => ({ snapshotId: 's1', text: `Snapshot for tab ${id}` }),
+      toContent: async (id, payload) => {
+        if (payload.__hc === 'payGuard') return { blocked: null };
+        return { text: `${payload.__hc} ok on tab ${id}` };
+      },
+      cdp,
+      reply: (_id, ok, data) => { lastReply = { ok, data }; },
+    });
+    return async (cmd, params = {}, sid = 'session-1', tabId = params.tabId) => {
       lastReply = null;
       await dispatch({ type: 'cmd', id: `req-${cmd}`, cmd, params, sid, tabId, live: [sid] });
       return lastReply;
+    };
+  };
+
+  let sendFn = buildDispatcher(spaces, localStore);
+
+  return {
+    mock,
+    get localStore() { return localStore; },
+    chrome,
+    tabs,
+    held,
+    get spaces() { return spaces; },
+    advance: ms => { now += ms; },
+    restartWorker({ clearSession = false } = {}) {
+      if (clearSession) {
+        for (const k of Object.keys(mock.session)) delete mock.session[k];
+      }
+      localStore = makeLocalStore();
+      spaces = createSpaces(chrome, cdp, { now: () => now, storage: localStore });
+      sendFn = buildDispatcher(spaces, localStore);
     },
+    send: (...args) => sendFn(...args),
   };
 }
+
+test('cold read failure never erases existing beatTaskArchive on recovery and guard re-protects archived pages', async () => {
+  const h = createIntegratedHarness({ failLocal: false });
+
+  // Create an initial TaskSpace while storage is healthy so beatTaskArchive exists on disk.
+  const existing = await h.send('spaces', { action: 'open', url: 'https://example.test/archived', label: 'Existing task' }, 'owner-a');
+  assert.equal(existing.ok, true);
+  assert.ok(h.mock.local.beatTaskArchive?.tasks?.[existing.data.spaceId]);
+
+  // Simulate cold SW restart (empty session) while chrome.storage.local is completely broken.
+  h.mock.control.failLocalGet = true;
+  h.mock.control.failLocalSet = true;
+  h.mock.control.failLocalRemove = true;
+  h.held.clear();
+  h.restartWorker({ clearSession: true });
+
+  // Opening a new space while degraded must succeed and must NOT queue an empty/overwriting beatTaskArchive.
+  const created = await h.send('spaces', { action: 'open', url: 'https://example.test/new', label: 'New task' }, 'owner-b');
+  assert.equal(created.ok, true, created.data?.message);
+  assert.equal(h.localStore.hasPending('beatTaskArchive'), false);
+
+  // Disk recovers and cooldown elapses.
+  h.mock.control.failLocalGet = false;
+  h.mock.control.failLocalSet = false;
+  h.mock.control.failLocalRemove = false;
+  h.advance(2_000);
+
+  // Guard on the previously archived tab must reconcile the existing archive and block unauthorized access.
+  await assert.rejects(h.spaces.guard(existing.data.tabId, 'owner-a'), /recovered|resume/i);
+
+  // Both the pre-existing archived space and the newly opened space must survive intact on disk.
+  const allSpaces = (await h.spaces.humanCommand({ action: 'list' })).spaces;
+  const ids = allSpaces.map(s => s.spaceId).sort();
+  assert.deepEqual(ids, [existing.data.spaceId, created.data.spaceId].sort());
+  assert.ok(h.mock.local.beatTaskArchive.tasks[existing.data.spaceId]);
+  assert.ok(h.mock.local.beatTaskArchive.tasks[created.data.spaceId]);
+  assert.equal(h.mock.local.beatTaskArchive.tasks[existing.data.spaceId].state, 'recovered');
+});
+
+test('stale session snapshot after session write failure never overrides a newer user-paused state across restart', async () => {
+  const h = createIntegratedHarness({ failLocal: false });
+
+  // Open space while both local and session are healthy -> session has state: 'running'.
+  const opened = await h.send('spaces', { action: 'open', url: 'https://example.test/pay', label: 'Paused task' }, 'owner-a');
+  assert.equal(opened.ok, true);
+  assert.equal(h.mock.session.beatTaskSpaces[opened.data.spaceId].state, 'running');
+
+  // Now fail BOTH session.set and session.remove when the user pauses/hands off the task,
+  // leaving a stale 'running' snapshot trapped in chrome.storage.session while local records 'user'.
+  h.mock.control.failSessionSet = true;
+  h.mock.control.failSessionRemove = true;
+  await h.spaces.humanCommand({ action: 'handoff', spaceId: opened.data.spaceId });
+  assert.equal(h.mock.local.beatTaskArchive.tasks[opened.data.spaceId].state, 'user');
+  assert.equal(h.mock.session.beatTaskSpaces[opened.data.spaceId].state, 'running');
+
+  // Service worker restarts with session writes working again; stale session must NOT revive running control.
+  h.mock.control.failSessionSet = false;
+  h.mock.control.failSessionRemove = false;
+  h.restartWorker({ clearSession: false });
+
+  const status = await h.spaces.command({ action: 'status', spaceId: opened.data.spaceId }, 'owner-a');
+  assert.equal(status.state, 'user');
+  assert.equal(status.pauseReason, 'handoff');
+  assert.equal(h.mock.session.beatTaskSpaces[opened.data.spaceId].state, 'user');
+  await assert.rejects(h.spaces.guard(opened.data.tabId, 'owner-a'), /user|resume/i);
+});
 
 test('spaces open and all core browser operations succeed under broken LevelDB and self-heal when disk recovers', async () => {
   const h = createIntegratedHarness({ failLocal: true });
@@ -394,7 +530,6 @@ test('spaces open and all core browser operations succeed under broken LevelDB a
   assert.equal(opened.data.state, 'running');
   assert.ok(Number.isInteger(opened.data.tabId));
   assert.equal(h.localStore.isDegraded(), true);
-  // Session storage still received the TaskSpace snapshot for worker-restart durability.
   assert.ok(h.mock.session.beatTaskSpaces[opened.data.spaceId]);
 
   const scope = { spaceId: opened.data.spaceId, tabId: opened.data.tabId };
@@ -438,14 +573,14 @@ test('spaces open and all core browser operations succeed under broken LevelDB a
   assert.match(statusCmd.data.text, /^ok\n/);
   assert.equal(statusCmd.data.storage?.degraded, true);
 
-  // 4. Ordinary tabs new/list also continue working via in-memory/session fallback.
+  // 4. Ordinary tabs new/list also continue working via pending delta fallback.
   const newTab = await h.send('tabs', { action: 'new', url: 'https://example.test/plain', label: 'plain' }, 'session-2');
   assert.equal(newTab.ok, true, newTab.data?.message);
   const tabList = await h.send('tabs', { action: 'list' }, 'session-2');
   assert.equal(tabList.ok, true);
   assert.match(tabList.data.text, /"plain"/);
 
-  // 5. Disk recovers -> cooldown elapses -> next operation automatically flushes archive and clears warning.
+  // 5. Disk recovers -> cooldown elapses -> next operation automatically reconciles, flushes archive and clears warning.
   h.mock.control.failLocalGet = false;
   h.mock.control.failLocalSet = false;
   h.mock.control.failLocalRemove = false;
@@ -463,6 +598,84 @@ test('spaces open and all core browser operations succeed under broken LevelDB a
   assert.equal(healthyStatus.data.storageWarning, undefined);
   const healthyStatusCmd = await h.send('status', { text: 'Done' });
   assert.deepEqual({ ...healthyStatusCmd.data }, { text: 'ok' });
+});
+
+test('popup L2 toggle does not confirm failed chrome.storage.local writes and surfaces an error', () => {
+  const popupSource = readFileSync(new URL('../extension/popup.js', import.meta.url), 'utf8');
+  const start = popupSource.indexOf('const l2btn =');
+  const end = popupSource.indexOf('const isPanel =');
+  const snippet = popupSource.slice(start, end);
+
+  const attrs = new Map();
+  const classes = new Set();
+  const l2btn = {
+    classList: { toggle: (name, on) => (on ? classes.add(name) : classes.delete(name)) },
+    setAttribute: (k, v) => attrs.set(k, v),
+    onclick: null,
+  };
+  const l2state = { textContent: '' };
+  const markbtn = { classList: { toggle: () => {} }, setAttribute: () => {}, onclick: null };
+  const markstate = { textContent: '' };
+  const sess = { textContent: '', append: () => {} };
+  const messages = [];
+
+  let failSet = true;
+  const storageState = { l2Disabled: false };
+  const chrome = {
+    runtime: {
+      lastError: null,
+      sendMessage: (_m, cb) => cb?.({ enabled: true, sessions: [] }),
+    },
+    storage: {
+      local: {
+        get: (key, cb) => {
+          chrome.runtime.lastError = null;
+          cb({ [key]: storageState[key] });
+        },
+        set: (items, cb) => {
+          if (failSet) {
+            chrome.runtime.lastError = { message: LEVELDB_IO_ERROR };
+            cb?.();
+            chrome.runtime.lastError = null;
+            return;
+          }
+          chrome.runtime.lastError = null;
+          Object.assign(storageState, items);
+          cb?.();
+        },
+      },
+    },
+  };
+
+  const context = vm.createContext({
+    chrome,
+    document: {
+      getElementById: id => ({ l2btn, l2state, markbtn, markstate, sess }[id]),
+      createElement: () => ({ className: '', style: {}, textContent: '', title: '', append: () => {} }),
+    },
+    t: key => key,
+    showMessage: (msg, isError) => messages.push({ msg, isError }),
+  });
+  vm.runInContext(snippet, context);
+
+  // Initial state is enabled (l2Disabled: false -> aria-pressed true).
+  assert.equal(attrs.get('aria-pressed'), 'true');
+  assert.equal(classes.has('on'), true);
+
+  // Clicking L2 off when storage.set fails must keep UI showing enabled and report an error.
+  l2btn.onclick();
+  assert.equal(attrs.get('aria-pressed'), 'true');
+  assert.equal(classes.has('on'), true);
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].isError, true);
+  assert.match(messages[0].msg, /Could not save setting/i);
+
+  // Once storage succeeds, clicking L2 off updates UI cleanly.
+  failSet = false;
+  l2btn.onclick();
+  assert.equal(attrs.get('aria-pressed'), 'false');
+  assert.equal(classes.has('on'), false);
+  assert.equal(storageState.l2Disabled, true);
 });
 
 test('workspace-pages and BeatBrowserUI degrade gracefully when chrome.storage.local throws IO errors', async () => {

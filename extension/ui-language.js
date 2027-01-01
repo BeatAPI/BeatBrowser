@@ -175,7 +175,8 @@
   "BeatBrowser · Completed": "BeatBrowser · 已完成",
   "BeatBrowser · Review": "BeatBrowser · 待确认",
   "BeatBrowser · Progress": "BeatBrowser · 新进展",
-  "Local storage fallback active; retrying automatically.": "本地存储暂时降级为内存模式，正在自动重试恢复。"
+  "Local storage fallback active; retrying automatically.": "本地存储暂时降级为内存模式，正在自动重试恢复。",
+  "Could not save setting. Free disk space or reload BeatBrowser.": "无法保存设置，请清理磁盘空间或重新加载扩展。"
 };
   const resolve = (saved, browser = globalThis.chrome?.i18n?.getUILanguage?.() || globalThis.navigator?.language || 'en') =>
     ['zh', 'en'].includes(saved) ? saved : /^zh(?:-|$)/i.test(browser) ? 'zh' : 'en';

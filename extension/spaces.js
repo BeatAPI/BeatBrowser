@@ -1,4 +1,5 @@
 import './ui-language.js';
+import {createResilientStorage} from './resilient-storage.js';
 import {createTaskStore} from './task-store.js';
 // [INPUT] Identified local sessions and explicit task-window requests.
 // [OUTPUT] Owned background workspaces, lifecycle receipts and delayed ended-task cleanup.
@@ -37,10 +38,11 @@ export function createSpaces(chrome, cdp, {
   storeTimeoutMs = DEFAULT_STORE_TIMEOUT_MS,
   storage,
 } = {}) {
-  const store = createTaskStore(chrome, { now, timeoutMs: storeTimeoutMs, storage });
+  const localStore = storage || createResilientStorage(chrome, { now });
+  const store = createTaskStore(chrome, { now, timeoutMs: storeTimeoutMs, storage: localStore });
   const withStorageDiagnostic = payload => {
-    const diagnostic = store.storageDiagnostic?.();
-    return diagnostic ? { ...payload, storageWarning: diagnostic.warning, storage: diagnostic } : payload;
+    const health = localStore.getHealth();
+    return health.degraded ? { ...payload, storageWarning: health.warning, storage: health } : payload;
   };
   const spaceActivity = new Map();
   const pageActivity = new Map();
@@ -883,5 +885,5 @@ export function createSpaces(chrome, cdp, {
     })));
   }
 
-  return { command, guard, contains, humanCommand, ownerEnded, bridgeLost, storageHealth: () => store.storageHealth() };
+  return { command, guard, contains, humanCommand, ownerEnded, bridgeLost };
 }

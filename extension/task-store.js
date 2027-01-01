@@ -29,6 +29,8 @@ export function createTaskStore(chrome, {now=Date.now, timeoutMs=DEFAULT_STORE_T
   const localStore = storage || createResilientStorage(chrome, { now });
   let initialized = null;
   let cache = null;
+  let archiveUnread = false;
+  const deletedSpaceIds = new Set();
   let storageQueue = Promise.resolve();
   let archiveQueue = Promise.resolve();
 
@@ -63,15 +65,84 @@ export function createTaskStore(chrome, {now=Date.now, timeoutMs=DEFAULT_STORE_T
     return identities;
   }
 
-  async function commitSnapshot(snapshotObj = cache || {}) {
-    const snapshot = structuredClone(snapshotObj);
-    await localStore.set({[ARCHIVE]:{version:2,tasks:snapshot}}, {timeoutMs});
-    if (chrome.storage?.session?.set) {
-      await timed(chrome.storage.session.set({[KEY]:snapshot}), 'chrome.storage.session.set').catch(() => {});
+  async function writeSessionSnapshot(snapshot) {
+    if (!chrome.storage?.session?.set) return;
+    try {
+      await timed(chrome.storage.session.set({[KEY]:snapshot}), 'chrome.storage.session.set');
+    } catch {
+      // Remove any stale session snapshot so a restart cannot revive a pre-pause state.
+      if (typeof chrome.storage.session.remove === 'function') {
+        await timed(chrome.storage.session.remove(KEY), 'chrome.storage.session.remove').catch(() => {});
+      }
     }
   }
 
+  async function commitSnapshot(snapshotObj = cache || {}) {
+    const snapshot = structuredClone(snapshotObj);
+    if (!archiveUnread) {
+      await localStore.set({[ARCHIVE]:{version:2,tasks:snapshot}}, {timeoutMs});
+    }
+    await writeSessionSnapshot(snapshot);
+  }
+
+  async function reconcileTasks(tasks) {
+    const list = Object.values(tasks);
+    if (!list.length) return;
+    const [tabs, identities, groups] = await Promise.all([
+      timed(chrome.tabs.query({}), 'chrome.tabs.query'),
+      targets().catch(() => []),
+      list.some(s => s.groupTitle)
+        ? timed(chrome.tabGroups.query({}), 'chrome.tabGroups.query').catch(() => [])
+        : Promise.resolve([]),
+    ]);
+    const fingerprints = await fingerprintsFor(tabs);
+    for (const s of list) await reconcile(s, tabs, identities, groups, fingerprints);
+  }
+
+  function archiveNewerThanSession(archived, fromSession) {
+    if (!archived) return false;
+    if (!fromSession) return true;
+    const seqA = Number(archived.sequence) || 0;
+    const seqS = Number(fromSession.sequence) || 0;
+    if (seqA !== seqS) return seqA > seqS;
+    const updA = Number(archived.updatedAt) || 0;
+    const updS = Number(fromSession.updatedAt) || 0;
+    if (updA !== updS) return updA > updS;
+    return fromSession.state === 'running' && archived.state !== 'running';
+  }
+
+  async function syncUnreadArchive() {
+    if (!archiveUnread) return;
+    await enqueueStorage(async () => {
+      if (!archiveUnread) return;
+      const res = await localStore.get(ARCHIVE, { timeoutMs });
+      if (localStore.isDegraded() && !localStore.hasPending(ARCHIVE)) return;
+      const saved = res?.[ARCHIVE];
+      const archivedTasks = [1, 2].includes(saved?.version) ? structuredClone(saved.tasks || {}) : {};
+      const toReconcile = {};
+      for (const [id, task] of Object.entries(archivedTasks)) {
+        if (!deletedSpaceIds.has(id) && !(cache && id in cache)) {
+          toReconcile[id] = task;
+        }
+      }
+      if (Object.keys(toReconcile).length) {
+        await reconcileTasks(toReconcile);
+      }
+      const merged = { ...toReconcile, ...(cache || {}) };
+      archiveUnread = false;
+      deletedSpaceIds.clear();
+      cache = merged;
+      const migrateGroups = Object.values(cache).some(s => s.groupTitle);
+      await commitSnapshot(cache);
+      if (migrateGroups) {
+        await removeLegacyGroups(cache);
+        await commitSnapshot(cache);
+      }
+    });
+  }
+
   async function persist(spaces, changedTabId) {
+    await syncUnreadArchive();
     let identities;
     const archive = structuredClone(spaces);
     for (const s of Object.values(archive)) {
@@ -85,6 +156,7 @@ export function createTaskStore(chrome, {now=Date.now, timeoutMs=DEFAULT_STORE_T
 
   async function saveSpace(space, changedTabId) {
     await ready();
+    await syncUnreadArchive();
     const copy = structuredClone(space);
     await enrichSpace(copy, changedTabId);
     // Reflect resolved native identities back onto the caller's record so
@@ -99,6 +171,7 @@ export function createTaskStore(chrome, {now=Date.now, timeoutMs=DEFAULT_STORE_T
       }
     }
     await enqueueStorage(async () => {
+      deletedSpaceIds.delete(copy.id);
       const next = { ...(cache || {}), [copy.id]: copy };
       await commitSnapshot(next);
       cache = next;
@@ -108,7 +181,9 @@ export function createTaskStore(chrome, {now=Date.now, timeoutMs=DEFAULT_STORE_T
 
   async function removeSpace(spaceId) {
     await ready();
+    await syncUnreadArchive();
     await enqueueStorage(async () => {
+      if (archiveUnread) deletedSpaceIds.add(spaceId);
       if (!cache || !(spaceId in cache)) return;
       const next = { ...cache };
       delete next[spaceId];
@@ -199,20 +274,40 @@ export function createTaskStore(chrome, {now=Date.now, timeoutMs=DEFAULT_STORE_T
     const session = chrome.storage?.session?.get
       ? (await timed(chrome.storage.session.get(KEY), 'chrome.storage.session.get').catch(() => ({})))?.[KEY]
       : null;
-    let tasks=session ? structuredClone(session) : null;
-    if(!tasks) {
-      const saved=(await localStore.get(ARCHIVE, {timeoutMs}))?.[ARCHIVE];
-      tasks=[1,2].includes(saved?.version)?structuredClone(saved.tasks || {}):{};
-      if (Object.keys(tasks).length) {
-        const [tabs,identities,groups]=await Promise.all([
-          timed(chrome.tabs.query({}), 'chrome.tabs.query'),
-          targets().catch(() => []),
-          Object.values(tasks).some(s=>s.groupTitle)
-            ? timed(chrome.tabGroups.query({}), 'chrome.tabGroups.query').catch(() => [])
-            : Promise.resolve([]),
-        ]);
-        const fingerprints = await fingerprintsFor(tabs);
-        for (const s of Object.values(tasks)) await reconcile(s,tabs,identities,groups,fingerprints);
+    let tasks = session ? structuredClone(session) : null;
+    let repairedFromArchive = false;
+    if (!tasks) {
+      const res = await localStore.get(ARCHIVE, { timeoutMs });
+      if (localStore.isDegraded() && !localStore.hasPending(ARCHIVE)) {
+        // Cold read failed: never overwrite an unread archive with an empty snapshot.
+        archiveUnread = true;
+        cache = {};
+        return;
+      }
+      const saved = res?.[ARCHIVE];
+      tasks = [1, 2].includes(saved?.version) ? structuredClone(saved.tasks || {}) : {};
+      await reconcileTasks(tasks);
+    } else {
+      const res = await localStore.get(ARCHIVE, { timeoutMs });
+      if (localStore.isDegraded() && !localStore.hasPending(ARCHIVE)) {
+        archiveUnread = true;
+      } else {
+        const saved = res?.[ARCHIVE];
+        if ([1, 2].includes(saved?.version) && saved.tasks) {
+          const toReconcile = {};
+          for (const [id, archived] of Object.entries(saved.tasks)) {
+            if (id in tasks && archiveNewerThanSession(archived, tasks[id])) {
+              const copy = structuredClone(archived);
+              if (copy.state === 'running') toReconcile[id] = copy;
+              tasks[id] = copy;
+              repairedFromArchive = true;
+            }
+          }
+          if (Object.keys(toReconcile).length) {
+            await reconcileTasks(toReconcile);
+            for (const [id, rec] of Object.entries(toReconcile)) tasks[id] = rec;
+          }
+        }
       }
     }
     // Save native identities before removing the old visual marker so a worker
@@ -222,6 +317,7 @@ export function createTaskStore(chrome, {now=Date.now, timeoutMs=DEFAULT_STORE_T
       await persist(tasks);
     } else {
       cache = tasks;
+      if (repairedFromArchive) await writeSessionSnapshot(cache);
     }
     if (migrateGroups) {
       await removeLegacyGroups(cache);
@@ -236,15 +332,13 @@ export function createTaskStore(chrome, {now=Date.now, timeoutMs=DEFAULT_STORE_T
 
   return {
     ready,
-    peek(){ return cache; },
-    async read(){ await ready(); return structuredClone(cache || {}); },
-    async getSpace(spaceId){ await ready(); return cache?.[spaceId] ? structuredClone(cache[spaceId]) : null; },
+    peek(){ return archiveUnread ? null : cache; },
+    async read(){ await ready(); await syncUnreadArchive(); return structuredClone(cache || {}); },
+    async getSpace(spaceId){ await ready(); await syncUnreadArchive(); return cache?.[spaceId] ? structuredClone(cache[spaceId]) : null; },
     write: persist,
     saveSpace,
     removeSpace,
     archiveEmpty,
-    storageHealth: () => localStore.getHealth(),
-    storageDiagnostic: () => localStore.getDiagnostic(),
     async retry(s){
       const [tabs,identities]=await Promise.all([
         timed(chrome.tabs.query({}), 'chrome.tabs.query'),

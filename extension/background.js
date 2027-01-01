@@ -2203,17 +2203,16 @@ const HANDLERS = {
 
   async tabs(p, tabId, ctx) {
     const sid = ctx?.sid;
-    const storageLocal = typeof localStore !== 'undefined' ? localStore : chrome.storage.local;
     if (p.action === 'list') {
       const live = liveOf(ctx);
       const [all, mineSlot] = await Promise.all([
         chrome.tabs.query({}),
-        storageLocal.get(sid === undefined ? 'activeTabId' : agentTabKey(sid)),
+        localStore.get(sid === undefined ? 'activeTabId' : agentTabKey(sid)),
       ]);
       const mine = mineSlot[sid === undefined ? 'activeTabId' : agentTabKey(sid)];
       
       
-      const slots = await storageLocal.get(null);
+      const slots = await localStore.get(null);
       const taken = new Set();       
       const mineToo = new Set();     
       for (const t of all) {
@@ -2234,7 +2233,7 @@ const HANDLERS = {
     if (p.action === 'new') {
       const tab = await chrome.tabs.create({ url: p.url || 'about:blank', active: !!p.focus });
       const label = String(p.label || '').slice(0, 40);
-      if (label) await storageLocal.set({ [labelKey(tab.id)]: label });
+      if (label) await localStore.set({ [labelKey(tab.id)]: label });
       await setActiveTabId(tab.id);   
       await claimTab(sid, tab.id, ctx);
       if (p.url) await waitForReady(tab.id, { expectNav: true });
@@ -2253,7 +2252,7 @@ const HANDLERS = {
       const id = await resolveTab(p.tabId, sid, ctx);
       const warn = await conflictNote(id, sid, ctx);
       const label = String(p.label || '').slice(0, 40);
-      if (label) await storageLocal.set({ [labelKey(id)]: label });
+      if (label) await localStore.set({ [labelKey(id)]: label });
       await setActiveTabId(id);
       await claimTab(sid, id, ctx);
       if (p.focus) await chrome.tabs.update(id, { active: true });
@@ -2355,14 +2354,13 @@ const HANDLERS = {
   async status(p, _tabId, ctx) {
     const text = String(p.text || '').trim().slice(0, 80);
     const sid = ctx?.sid;
-    const storageLocal = typeof localStore !== 'undefined' ? localStore : chrome.storage.local;
     if (sid && text) {
       await chrome.storage.session.set({ [intentKey(sid)]: { text, t: Date.now() } }).catch(() => {});
-      const { [agentTabKey(sid)]: tab } = await storageLocal.get(agentTabKey(sid)).catch(() => ({}));
+      const { [agentTabKey(sid)]: tab } = await localStore.get(agentTabKey(sid)).catch(() => ({}));
       if (tab) void syncMark(tab, { sid });
     }
-    const storage = typeof localStore !== 'undefined' ? localStore.getDiagnostic() : null;
-    if (storage) {
+    const storage = localStore.getHealth();
+    if (storage.degraded) {
       return { text: `ok\n⚠️ ${storage.warning}`, storage };
     }
     return { text: 'ok' };
@@ -2411,18 +2409,17 @@ chrome.alarms?.onAlarm.addListener(async () => {
   setBadge(await connected());
 });
 chrome.tabs.onRemoved.addListener(async (tabId) => {
-  const storageLocal = typeof localStore !== 'undefined' ? localStore : chrome.storage.local;
   try {
-    const all = await storageLocal.get(null);
+    const all = await localStore.get(null);
     const dead = Object.keys(all).filter((k) => (k === 'activeTabId' || k.startsWith('agentTab:')) && all[k] === tabId);
     if (all[labelKey(tabId)] !== undefined) dead.push(labelKey(tabId));
-    if (dead.length) await storageLocal.remove(dead);
+    if (dead.length) await localStore.remove(dead);
 
     const shrunk = {};
     for (const [k, v] of Object.entries(all)) {
       if (k.startsWith(REG_PREFIX) && Array.isArray(v) && v.includes(tabId)) shrunk[k] = v.filter((t) => t !== tabId);
     }
-    if (Object.keys(shrunk).length) await storageLocal.set(shrunk);
+    if (Object.keys(shrunk).length) await localStore.set(shrunk);
   } catch {  }
   try {
     const sess = await chrome.storage.session.get(null);
@@ -2430,7 +2427,7 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
       (k.startsWith('seen:') && k.endsWith(':' + tabId)) || k === frameSnapKey(tabId));
     if (gone.length) await chrome.storage.session.remove(gone);
   } catch {  }
-  await Promise.resolve(noteMarked(tabId, false)).catch(() => {});
+  await noteMarked(tabId, false);
   emit('tab_closed', { tabId });
 });
 
