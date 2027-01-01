@@ -3,6 +3,7 @@
 // [POS] TaskSpace storage. [PROTOCOL] No cookies, page bodies or raw URLs persisted.
 import { createResilientStorage } from './resilient-storage.js';
 const KEY = 'beatTaskSpaces';
+const META_KEY = 'beatTaskMeta';
 const ARCHIVE = 'beatTaskArchive';
 const TERMINAL = new Set(['finished','stopped']);
 const INACTIVE = new Set(['interrupted','recovered','expired']);
@@ -29,7 +30,9 @@ export function createTaskStore(chrome, {now=Date.now, timeoutMs=DEFAULT_STORE_T
   const localStore = storage || createResilientStorage(chrome, { now });
   let initialized = null;
   let cache = null;
-  let archiveUnread = false;
+  let partial = false;
+  let dirty = false;
+  let metaActive = false;
   const deletedSpaceIds = new Set();
   let storageQueue = Promise.resolve();
   let archiveQueue = Promise.resolve();
@@ -65,6 +68,25 @@ export function createTaskStore(chrome, {now=Date.now, timeoutMs=DEFAULT_STORE_T
     return identities;
   }
 
+  async function syncSessionMeta() {
+    if (!chrome.storage?.session?.set) return;
+    if (!partial && !dirty && !deletedSpaceIds.size) {
+      if (!metaActive) return;
+      metaActive = false;
+      if (typeof chrome.storage.session.remove === 'function') {
+        await timed(chrome.storage.session.remove(META_KEY), 'chrome.storage.session.remove').catch(() => {});
+      } else {
+        await timed(chrome.storage.session.set({[META_KEY]:null}), 'chrome.storage.session.set').catch(() => {});
+      }
+      return;
+    }
+    metaActive = true;
+    await timed(
+      chrome.storage.session.set({[META_KEY]:{partial, dirty, deleted:[...deletedSpaceIds]}}),
+      'chrome.storage.session.set',
+    ).catch(() => {});
+  }
+
   async function writeSessionSnapshot(snapshot) {
     if (!chrome.storage?.session?.set) return;
     try {
@@ -79,10 +101,12 @@ export function createTaskStore(chrome, {now=Date.now, timeoutMs=DEFAULT_STORE_T
 
   async function commitSnapshot(snapshotObj = cache || {}) {
     const snapshot = structuredClone(snapshotObj);
-    if (!archiveUnread) {
+    if (!partial) {
       await localStore.set({[ARCHIVE]:{version:2,tasks:snapshot}}, {timeoutMs});
     }
+    dirty = partial || localStore.isDegraded() || localStore.hasPending(ARCHIVE);
     await writeSessionSnapshot(snapshot);
+    await syncSessionMeta();
   }
 
   async function reconcileTasks(tasks) {
@@ -99,50 +123,93 @@ export function createTaskStore(chrome, {now=Date.now, timeoutMs=DEFAULT_STORE_T
     for (const s of list) await reconcile(s, tabs, identities, groups, fingerprints);
   }
 
-  function archiveNewerThanSession(archived, fromSession) {
-    if (!archived) return false;
-    if (!fromSession) return true;
-    const seqA = Number(archived.sequence) || 0;
-    const seqS = Number(fromSession.sequence) || 0;
-    if (seqA !== seqS) return seqA > seqS;
-    const updA = Number(archived.updatedAt) || 0;
-    const updS = Number(fromSession.updatedAt) || 0;
-    if (updA !== updS) return updA > updS;
-    return fromSession.state === 'running' && archived.state !== 'running';
+  function isNewerTask(a, b) {
+    if (!a) return false;
+    if (!b) return true;
+    const seqA = Number(a.sequence) || 0;
+    const seqB = Number(b.sequence) || 0;
+    if (seqA !== seqB) return seqA > seqB;
+    const updA = Number(a.updatedAt) || 0;
+    const updB = Number(b.updatedAt) || 0;
+    if (updA !== updB) return updA > updB;
+    return b.state === 'running' && a.state !== 'running';
   }
 
-  async function syncUnreadArchive() {
-    if (!archiveUnread) return;
-    await enqueueStorage(async () => {
-      if (!archiveUnread) return;
-      const res = await localStore.get(ARCHIVE, { timeoutMs });
-      if (localStore.isDegraded() && !localStore.hasPending(ARCHIVE)) return;
-      const saved = res?.[ARCHIVE];
-      const archivedTasks = [1, 2].includes(saved?.version) ? structuredClone(saved.tasks || {}) : {};
-      const toReconcile = {};
-      for (const [id, task] of Object.entries(archivedTasks)) {
-        if (!deletedSpaceIds.has(id) && !(cache && id in cache)) {
-          toReconcile[id] = task;
-        }
+  async function reconcileWithArchive(baseTasks, { hasSession = true, fromStartup = false } = {}) {
+    const res = await localStore.get(ARCHIVE, { timeoutMs });
+    if (localStore.isDegraded()) {
+      if (fromStartup) partial = true;
+      cache = baseTasks;
+      await syncSessionMeta();
+      return;
+    }
+    const saved = res?.[ARCHIVE];
+    const archivedTasks = [1, 2].includes(saved?.version) ? structuredClone(saved.tasks || {}) : {};
+    const merged = {};
+    const toReconcile = {};
+    let needsLocalWrite = !hasSession || dirty;
+    let needsSessionWrite = !hasSession;
+
+    for (const id of new Set([...Object.keys(archivedTasks), ...Object.keys(baseTasks)])) {
+      if (deletedSpaceIds.has(id)) {
+        if (id in archivedTasks) needsLocalWrite = true;
+        continue;
       }
-      if (Object.keys(toReconcile).length) {
-        await reconcileTasks(toReconcile);
+      const archived = archivedTasks[id];
+      const current = baseTasks[id];
+      if (!current) {
+        const copy = structuredClone(archived);
+        toReconcile[id] = copy;
+        merged[id] = copy;
+        needsSessionWrite = true;
+        if (hasSession) needsLocalWrite = true;
+      } else if (!archived) {
+        merged[id] = structuredClone(current);
+        needsLocalWrite = true;
+      } else if (isNewerTask(archived, current)) {
+        const copy = structuredClone(archived);
+        if (copy.state === 'running') toReconcile[id] = copy;
+        merged[id] = copy;
+        needsSessionWrite = true;
+      } else {
+        merged[id] = structuredClone(current);
+        if (isNewerTask(current, archived)) needsLocalWrite = true;
       }
-      const merged = { ...toReconcile, ...(cache || {}) };
-      archiveUnread = false;
-      deletedSpaceIds.clear();
-      cache = merged;
-      const migrateGroups = Object.values(cache).some(s => s.groupTitle);
+    }
+
+    await reconcileTasks(toReconcile);
+    partial = false;
+    deletedSpaceIds.clear();
+    cache = merged;
+
+    const migrateGroups = Object.values(cache).some(s => s.groupTitle);
+    if (needsLocalWrite || migrateGroups) {
+      if (!hasSession || migrateGroups) {
+        let identities;
+        for (const s of Object.values(cache)) identities = await enrichSpace(s, undefined, identities);
+      }
       await commitSnapshot(cache);
       if (migrateGroups) {
         await removeLegacyGroups(cache);
         await commitSnapshot(cache);
       }
+    } else {
+      dirty = false;
+      if (needsSessionWrite) await writeSessionSnapshot(cache);
+      await syncSessionMeta();
+    }
+  }
+
+  async function syncArchive() {
+    if (!partial && !dirty) return;
+    await enqueueStorage(async () => {
+      if (!partial && !dirty) return;
+      await reconcileWithArchive(cache || {}, { hasSession: true });
     });
   }
 
   async function persist(spaces, changedTabId) {
-    await syncUnreadArchive();
+    await syncArchive();
     let identities;
     const archive = structuredClone(spaces);
     for (const s of Object.values(archive)) {
@@ -156,7 +223,7 @@ export function createTaskStore(chrome, {now=Date.now, timeoutMs=DEFAULT_STORE_T
 
   async function saveSpace(space, changedTabId) {
     await ready();
-    await syncUnreadArchive();
+    await syncArchive();
     const copy = structuredClone(space);
     await enrichSpace(copy, changedTabId);
     // Reflect resolved native identities back onto the caller's record so
@@ -181,9 +248,9 @@ export function createTaskStore(chrome, {now=Date.now, timeoutMs=DEFAULT_STORE_T
 
   async function removeSpace(spaceId) {
     await ready();
-    await syncUnreadArchive();
+    await syncArchive();
     await enqueueStorage(async () => {
-      if (archiveUnread) deletedSpaceIds.add(spaceId);
+      if (partial || localStore.isDegraded()) deletedSpaceIds.add(spaceId);
       if (!cache || !(spaceId in cache)) return;
       const next = { ...cache };
       delete next[spaceId];
@@ -271,58 +338,18 @@ export function createTaskStore(chrome, {now=Date.now, timeoutMs=DEFAULT_STORE_T
   }
 
   async function initialize() {
-    const session = chrome.storage?.session?.get
-      ? (await timed(chrome.storage.session.get(KEY), 'chrome.storage.session.get').catch(() => ({})))?.[KEY]
-      : null;
-    let tasks = session ? structuredClone(session) : null;
-    let repairedFromArchive = false;
-    if (!tasks) {
-      const res = await localStore.get(ARCHIVE, { timeoutMs });
-      if (localStore.isDegraded() && !localStore.hasPending(ARCHIVE)) {
-        // Cold read failed: never overwrite an unread archive with an empty snapshot.
-        archiveUnread = true;
-        cache = {};
-        return;
-      }
-      const saved = res?.[ARCHIVE];
-      tasks = [1, 2].includes(saved?.version) ? structuredClone(saved.tasks || {}) : {};
-      await reconcileTasks(tasks);
-    } else {
-      const res = await localStore.get(ARCHIVE, { timeoutMs });
-      if (localStore.isDegraded() && !localStore.hasPending(ARCHIVE)) {
-        archiveUnread = true;
-      } else {
-        const saved = res?.[ARCHIVE];
-        if ([1, 2].includes(saved?.version) && saved.tasks) {
-          const toReconcile = {};
-          for (const [id, archived] of Object.entries(saved.tasks)) {
-            if (id in tasks && archiveNewerThanSession(archived, tasks[id])) {
-              const copy = structuredClone(archived);
-              if (copy.state === 'running') toReconcile[id] = copy;
-              tasks[id] = copy;
-              repairedFromArchive = true;
-            }
-          }
-          if (Object.keys(toReconcile).length) {
-            await reconcileTasks(toReconcile);
-            for (const [id, rec] of Object.entries(toReconcile)) tasks[id] = rec;
-          }
-        }
-      }
+    const sessData = chrome.storage?.session?.get
+      ? (await timed(chrome.storage.session.get([KEY, META_KEY]), 'chrome.storage.session.get').catch(() => ({}))) || {}
+      : {};
+    const session = sessData[KEY];
+    const meta = sessData[META_KEY];
+    if (meta && typeof meta === 'object') {
+      partial = !!meta.partial;
+      dirty = !!meta.dirty;
+      metaActive = true;
+      for (const id of Array.isArray(meta.deleted) ? meta.deleted : []) deletedSpaceIds.add(id);
     }
-    // Save native identities before removing the old visual marker so a worker
-    // restart during migration cannot lose page associations.
-    const migrateGroups = Object.values(tasks).some(s => s.groupTitle);
-    if (!session || migrateGroups) {
-      await persist(tasks);
-    } else {
-      cache = tasks;
-      if (repairedFromArchive) await writeSessionSnapshot(cache);
-    }
-    if (migrateGroups) {
-      await removeLegacyGroups(cache);
-      await persist(cache);
-    }
+    await reconcileWithArchive(session ? structuredClone(session) : {}, { hasSession: !!session, fromStartup: true });
   }
 
   async function ready() {
@@ -332,9 +359,9 @@ export function createTaskStore(chrome, {now=Date.now, timeoutMs=DEFAULT_STORE_T
 
   return {
     ready,
-    peek(){ return archiveUnread ? null : cache; },
-    async read(){ await ready(); await syncUnreadArchive(); return structuredClone(cache || {}); },
-    async getSpace(spaceId){ await ready(); await syncUnreadArchive(); return cache?.[spaceId] ? structuredClone(cache[spaceId]) : null; },
+    peek(){ return (partial || dirty) ? null : cache; },
+    async read(){ await ready(); await syncArchive(); return structuredClone(cache || {}); },
+    async getSpace(spaceId){ await ready(); await syncArchive(); return cache?.[spaceId] ? structuredClone(cache[spaceId]) : null; },
     write: persist,
     saveSpace,
     removeSpace,

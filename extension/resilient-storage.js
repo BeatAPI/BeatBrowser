@@ -315,9 +315,15 @@ export function createResilientStorage(chrome, {
           return true;
         }
         if (writeDegraded) {
-          // Do not clear write degradation on a read-only check: LevelDB on a full disk
-          // can serve stale reads while still rejecting NewWritableFile on every write.
-          return false;
+          // Verify write capability with a no-op set so a read-only LevelDB cannot
+          // falsely clear write degradation, while 0-pending probes recover immediately.
+          await withOptionalTimeout(
+            chrome.storage.local.set({}),
+            timeoutMs,
+            'chrome.storage.local.set',
+          );
+          markRecovered();
+          return true;
         }
         await withOptionalTimeout(
           chrome.storage.local.get(null),
@@ -401,12 +407,15 @@ export function createResilientStorage(chrome, {
         'chrome.storage.local.set',
       );
     } catch (error) {
+      let queued = 0;
       for (const [key, value] of entries) {
         if (keySeq.get(key) === ver) {
           pendingSets.set(key, cloneValue(value));
           pendingDeletes.delete(key);
+          queued += 1;
         }
       }
+      if (!queued) return;
       markDegraded(error, { isWrite: true });
       await syncSessionMirror();
     }
@@ -444,12 +453,15 @@ export function createResilientStorage(chrome, {
         'chrome.storage.local.remove',
       );
     } catch (error) {
+      let queued = 0;
       for (const key of list) {
         if (keySeq.get(key) === ver) {
           pendingDeletes.add(key);
           pendingSets.delete(key);
+          queued += 1;
         }
       }
+      if (!queued) return;
       markDegraded(error, { isWrite: true });
       await syncSessionMirror();
     }

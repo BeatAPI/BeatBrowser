@@ -303,6 +303,52 @@ test('write degradation is not falsely cleared by read-only checks while writes 
   assert.equal(store.isDegraded(), true);
 });
 
+test('superseded failed write leaving 0 pending keys does not stick in degraded mode and reads recover immediately', async () => {
+  let now = 5_000;
+  const mock = createMockChrome({ initialLocal: { untouched: 'disk-val' } });
+  const store = createResilientStorage(mock.chrome, {
+    now: () => now,
+    retryCooldownMs: 1_000,
+    logger: { warn: () => {}, info: () => {} },
+  });
+
+  // Start write A (will fail after write B succeeds for the same key).
+  let releaseFail;
+  let startedFail;
+  const failGate = new Promise(resolve => { startedFail = resolve; });
+  mock.control.onLocalSet = async items => {
+    if (items.activeTabId === 1) {
+      startedFail();
+      await new Promise(resolve => { releaseFail = resolve; });
+      throw new Error(LEVELDB_IO_ERROR);
+    }
+  };
+
+  const writeA = store.set({ activeTabId: 1 });
+  await failGate;
+  // Write B supersedes key 'activeTabId' and succeeds while write A is still in flight.
+  await store.set({ activeTabId: 2 });
+  releaseFail();
+  await writeA;
+
+  // Superseded failure left 0 pending keys and must NOT leave store stuck in degraded mode.
+  assert.equal(store.isDegraded(), false);
+  assert.equal(store.getHealth().pendingSyncKeys, 0);
+  assert.deepEqual(await store.get(['activeTabId', 'untouched']), { activeTabId: 2, untouched: 'disk-val' });
+
+  // Also verify 0-pending writeDegraded recovery probe recovers cleanly once writes work again.
+  mock.control.onLocalSet = null;
+  mock.control.failLocalSet = true;
+  await store.set({ transient: 'x' });
+  assert.equal(store.isDegraded(), true);
+  // Supersede with a successful probe after disk recovers even if pending becomes empty.
+  mock.control.failLocalSet = false;
+  now += 1_000;
+  assert.equal(await store.probeRecovery(), true);
+  assert.equal(store.isDegraded(), false);
+  assert.deepEqual(await store.get(['transient', 'untouched']), { transient: 'x', untouched: 'disk-val' });
+});
+
 function createIntegratedHarness({ initialLocal = {}, initialSession = {}, failLocal = true, initialTabs = [] } = {}) {
   let now = 10_000;
   let nextTabId = 20;
@@ -491,6 +537,106 @@ test('cold read failure never erases existing beatTaskArchive on recovery and gu
   assert.ok(h.mock.local.beatTaskArchive.tasks[existing.data.spaceId]);
   assert.ok(h.mock.local.beatTaskArchive.tasks[created.data.spaceId]);
   assert.equal(h.mock.local.beatTaskArchive.tasks[existing.data.spaceId].state, 'recovered');
+});
+
+test('cold-read failure -> open B -> restart with healthy disk reconciles both A and B without letting B erase A', async () => {
+  const h = createIntegratedHarness({ failLocal: false });
+
+  // Seed archived space A on disk.
+  const spaceA = await h.send('spaces', { action: 'open', url: 'https://example.test/a', label: 'Space A' }, 'owner-a');
+  assert.equal(spaceA.ok, true);
+
+  // Cold restart while disk is broken, then open B (session now holds B + partial/dirty meta).
+  h.mock.control.failLocalGet = true;
+  h.mock.control.failLocalSet = true;
+  h.mock.control.failLocalRemove = true;
+  h.held.clear();
+  h.restartWorker({ clearSession: true });
+
+  const spaceB = await h.send('spaces', { action: 'open', url: 'https://example.test/b', label: 'Space B' }, 'owner-b');
+  assert.equal(spaceB.ok, true, spaceB.data?.message);
+  assert.equal(h.mock.session.beatTaskMeta?.partial, true);
+  assert.equal(h.mock.session.beatTaskMeta?.dirty, true);
+
+  // Disk becomes healthy before the next SW restart (session survives).
+  h.mock.control.failLocalGet = false;
+  h.mock.control.failLocalSet = false;
+  h.mock.control.failLocalRemove = false;
+  h.restartWorker({ clearSession: false });
+
+  // Another owner cannot bypass guard on A, and reporting on B must NOT erase A.
+  await assert.rejects(h.spaces.guard(spaceA.data.tabId, 'owner-b'), /another session|recovered/i);
+  const repB = await h.send('spaces', { action: 'report', spaceId: spaceB.data.spaceId, message: 'progress-b' }, 'owner-b');
+  assert.equal(repB.ok, true, repB.data?.message);
+
+  assert.ok(h.mock.local.beatTaskArchive.tasks[spaceA.data.spaceId], 'Archived space A must survive');
+  assert.ok(h.mock.local.beatTaskArchive.tasks[spaceB.data.spaceId], 'New space B must be persisted');
+  assert.equal(h.mock.local.beatTaskArchive.tasks[spaceA.data.spaceId].state, 'recovered');
+  assert.equal(h.mock.local.beatTaskArchive.tasks[spaceB.data.spaceId].progress, 'progress-b');
+  assert.equal(h.mock.session.beatTaskMeta, undefined);
+});
+
+test('delayed disk recovery never lets stale running overwrite a newer user pause', async () => {
+  const h = createIntegratedHarness({ failLocal: false });
+
+  // Open space while healthy.
+  const opened = await h.send('spaces', { action: 'open', url: 'https://example.test/pause-safe', label: 'Pause test' }, 'owner-a');
+  assert.equal(opened.ok, true);
+
+  // Simulate stale running in session while disk holds newer user pause, with local broken during restart.
+  h.mock.local.beatTaskArchive.tasks[opened.data.spaceId].state = 'user';
+  h.mock.local.beatTaskArchive.tasks[opened.data.spaceId].pauseReason = 'window-focused';
+  h.mock.local.beatTaskArchive.tasks[opened.data.spaceId].sequence += 5;
+
+  h.mock.control.failLocalGet = true;
+  h.mock.control.failLocalSet = true;
+  h.mock.control.failLocalRemove = true;
+  h.restartWorker({ clearSession: false });
+  await h.spaces.command({ action: 'list' }, 'owner-a');
+
+  // Disk recovers after cooldown -> delayed reconciliation must adopt the newer user pause from archive.
+  h.mock.control.failLocalGet = false;
+  h.mock.control.failLocalSet = false;
+  h.mock.control.failLocalRemove = false;
+  h.advance(2_000);
+
+  const status = await h.spaces.command({ action: 'status', spaceId: opened.data.spaceId }, 'owner-a');
+  assert.equal(status.state, 'user');
+  assert.equal(status.pauseReason, 'window-focused');
+  assert.equal(h.mock.local.beatTaskArchive.tasks[opened.data.spaceId].state, 'user');
+  assert.equal(h.mock.session.beatTaskSpaces[opened.data.spaceId].state, 'user');
+});
+
+test('session-only pause during local outage flushes to healthy disk on restart instead of staying unpersisted', async () => {
+  const h = createIntegratedHarness({ failLocal: false });
+
+  // Open space while healthy (both disk and session have state: 'running').
+  const opened = await h.send('spaces', { action: 'open', url: 'https://example.test/flush-pause', label: 'Session pause' }, 'owner-a');
+  assert.equal(opened.ok, true);
+  assert.equal(h.mock.local.beatTaskArchive.tasks[opened.data.spaceId].state, 'running');
+
+  // Local storage fails when user hands off / pauses; pause lands only in session + dirty meta.
+  h.mock.control.failLocalGet = true;
+  h.mock.control.failLocalSet = true;
+  h.mock.control.failLocalRemove = true;
+  await h.spaces.humanCommand({ action: 'handoff', spaceId: opened.data.spaceId });
+  assert.equal(h.mock.session.beatTaskSpaces[opened.data.spaceId].state, 'user');
+  assert.equal(h.mock.session.beatTaskMeta?.dirty, true);
+  assert.equal(h.mock.local.beatTaskArchive.tasks[opened.data.spaceId].state, 'running');
+
+  // Disk recovers before SW restarts (session survives).
+  h.mock.control.failLocalGet = false;
+  h.mock.control.failLocalSet = false;
+  h.mock.control.failLocalRemove = false;
+  h.restartWorker({ clearSession: false });
+
+  const status = await h.spaces.command({ action: 'status', spaceId: opened.data.spaceId }, 'owner-a');
+  assert.equal(status.state, 'user');
+  assert.equal(h.localStore.getHealth().status, 'ok');
+  // Disk archive MUST now reflect the user pause rather than staying stale running.
+  assert.equal(h.mock.local.beatTaskArchive.tasks[opened.data.spaceId].state, 'user');
+  assert.equal(h.mock.local.beatTaskArchive.tasks[opened.data.spaceId].pauseReason, 'handoff');
+  assert.equal(h.mock.session.beatTaskMeta, undefined);
 });
 
 test('stale session snapshot after session write failure never overrides a newer user-paused state across restart', async () => {
