@@ -858,6 +858,60 @@ test('ownerEnded, bridgeLost and 31-minute maintenance skip unverified partial t
   assert.equal(h.mock.local.beatTaskArchive.tasks[spaceA.data.spaceId].pages[0].handedToUser, true);
 });
 
+test('cleanup-all while partial protects pre-restart tabs and needsConfirmation preserves archived handedToUser across recovery', async () => {
+  const h = createIntegratedHarness({ failLocal: false });
+
+  // Open space A and perform human handoff while session.set/remove fail (disk has user/handoff + handedToUser:true,
+  // session keeps stale running).
+  const spaceA = await h.send('spaces', { action: 'open', url: 'https://example.test/clear-all-safe', label: 'Space A' }, 'owner-a');
+  assert.equal(spaceA.ok, true);
+  h.mock.control.failSessionSet = true;
+  h.mock.control.failSessionRemove = true;
+  await h.spaces.humanCommand({ action: 'handoff', spaceId: spaceA.data.spaceId });
+  assert.equal(h.mock.local.beatTaskArchive.tasks[spaceA.data.spaceId].pages[0].handedToUser, true);
+  assert.equal(h.mock.session.beatTaskSpaces[spaceA.data.spaceId].state, 'running');
+
+  // Restart with unreadable local (partial=true) and working session.
+  h.mock.control.failSessionSet = false;
+  h.mock.control.failSessionRemove = false;
+  h.mock.control.failLocalGet = true;
+  h.mock.control.failLocalSet = true;
+  h.restartWorker({ clearSession: false });
+
+  // Open fresh space B in this boot, then trigger human Clear all (cleanup-all).
+  const spaceB = await h.send('spaces', { action: 'open', url: 'https://example.test/fresh-cleanup', label: 'Space B' }, 'owner-b');
+  assert.equal(spaceB.ok, true);
+  const clearAll = await h.spaces.humanCommand({ action: 'cleanup-all', userConfirmed: true });
+  assert.equal(clearAll.removed, 1);
+  assert.equal(clearAll.failed, 1);
+  assert.ok(h.tabs.has(spaceA.data.tabId), 'Pre-restart potentially handed-off tab A must not be closed by Clear all while partial');
+  assert.equal(h.tabs.has(spaceB.data.tabId), false, 'Fresh current-boot space B should clean up normally');
+
+  // Now stale running session A triggers report(needsConfirmation:true) -> state becomes user/review-requested
+  // with higher sequence than archived user/handoff, without handedToUser or explicit resume.
+  const reviewRes = await h.send('spaces', {
+    action: 'report',
+    spaceId: spaceA.data.spaceId,
+    message: 'Need review',
+    needsConfirmation: true,
+  }, 'owner-a');
+  assert.equal(reviewRes.ok, true);
+  assert.equal(reviewRes.data.state, 'user');
+  assert.equal(reviewRes.data.pauseReason, 'review-requested');
+  assert.equal(reviewRes.data.pages[0].handedToUser, undefined);
+
+  // Disk recovers -> reconciliation must preserve handedToUser:true (and handoff) from archive.
+  h.mock.control.failLocalGet = false;
+  h.mock.control.failLocalSet = false;
+  h.advance(2_000);
+
+  const reconciled = await h.spaces.command({ action: 'status', spaceId: spaceA.data.spaceId }, 'owner-a');
+  assert.equal(reconciled.state, 'user');
+  assert.equal(reconciled.pauseReason, 'handoff');
+  assert.equal(reconciled.pages[0].handedToUser, true);
+  assert.equal(h.mock.local.beatTaskArchive.tasks[spaceA.data.spaceId].pages[0].handedToUser, true);
+});
+
 test('stale session snapshot after session write failure never overrides a newer user-paused state across restart', async () => {
   const h = createIntegratedHarness({ failLocal: false });
 

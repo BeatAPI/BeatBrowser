@@ -183,8 +183,25 @@ export function createTaskStore(chrome, {now=Date.now, timeoutMs=DEFAULT_STORE_T
         merged[id] = copy;
         needsSessionWrite = true;
       } else {
-        merged[id] = structuredClone(current);
-        if (isNewerTask(current, archived)) needsLocalWrite = true;
+        const copy = structuredClone(current);
+        let preserved = false;
+        if (!resumedAfter(copy, Number(archived.sequence) || 0)) {
+          const archivedPages = archived.pages || [];
+          const allHanded = archived.pauseReason === 'handoff';
+          for (const page of copy.pages || []) {
+            if (!page.handedToUser && (allHanded || archivedPages.some(ap => ap.handedToUser && (ap.label === page.label || ap.tabId === page.tabId)))) {
+              page.handedToUser = true;
+              preserved = true;
+            }
+          }
+          if (allHanded && copy.state === 'user' && copy.pauseReason !== 'handoff') {
+            copy.pauseReason = 'handoff';
+            preserved = true;
+          }
+        }
+        merged[id] = copy;
+        if (preserved) needsSessionWrite = true;
+        if (preserved || isNewerTask(current, archived)) needsLocalWrite = true;
       }
     }
 

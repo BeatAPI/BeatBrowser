@@ -418,6 +418,9 @@ export function createSpaces(chrome, cdp, {
   }
 
   async function cleanupSpace(s, { dueNow = false } = {}) {
+    if (isUnverifiedPartial(s.id)) {
+      fail('TaskSpace storage is temporarily unavailable; cleanup of pre-existing spaces waits until archived ownership is verified.');
+    }
     const handedOff = s.pauseReason === 'handoff';
     if (handedOff) for (const page of pages(s)) page.handedToUser = true;
     if (!TERMINAL.has(s.state)) {
