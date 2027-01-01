@@ -35,8 +35,13 @@ export function createSpaces(chrome, cdp, {
   opTimeoutMs = DEFAULT_OP_TIMEOUT_MS,
   releaseTimeoutMs = DEFAULT_RELEASE_TIMEOUT_MS,
   storeTimeoutMs = DEFAULT_STORE_TIMEOUT_MS,
+  storage,
 } = {}) {
-  const store = createTaskStore(chrome, { now, timeoutMs: storeTimeoutMs });
+  const store = createTaskStore(chrome, { now, timeoutMs: storeTimeoutMs, storage });
+  const withStorageDiagnostic = payload => {
+    const diagnostic = store.storageDiagnostic?.();
+    return diagnostic ? { ...payload, storageWarning: diagnostic.warning, storage: diagnostic } : payload;
+  };
   const spaceActivity = new Map();
   const pageActivity = new Map();
   const spaceLocks = new Map();
@@ -446,7 +451,7 @@ export function createSpaces(chrome, cdp, {
       await drainSet(pendingAlarms);
       await drainSet(pendingRemovals);
       const spaces = await store.read();
-      return { spaces: Object.values(spaces).filter(s => s.owner === sid || s.recovered).map(s => ({ ...publicSpace(s), owned: s.owner === sid })) };
+      return withStorageDiagnostic({ spaces: Object.values(spaces).filter(s => s.owner === sid || s.recovered).map(s => ({ ...publicSpace(s), owned: s.owner === sid })) });
     }
     if (p.action === 'open') return open(p, sid);
     if (['status', 'pages', 'events'].includes(p.action)) {
@@ -461,7 +466,7 @@ export function createSpaces(chrome, cdp, {
           truncated: !!s.events?.length && Number(p.after) < s.events[0].sequence - 1,
         };
       }
-      return publicSpace(s);
+      return p.action === 'status' ? withStorageDiagnostic(publicSpace(s)) : publicSpace(s);
     }
     await ensureReady();
     if (!p.spaceId) fail('Unknown TaskSpace for this session.');
@@ -777,7 +782,7 @@ export function createSpaces(chrome, cdp, {
       await drainSet(pendingAlarms);
       await drainSet(pendingRemovals);
       const spaces = await store.read();
-      return { spaces: Object.values(spaces).map(publicSpace) };
+      return withStorageDiagnostic({ spaces: Object.values(spaces).map(publicSpace) });
     }
     if (p.action === 'cleanup' || p.action === 'cleanup-ended' || p.action === 'cleanup-all') {
       await ensureReady();
@@ -878,5 +883,5 @@ export function createSpaces(chrome, cdp, {
     })));
   }
 
-  return { command, guard, contains, humanCommand, ownerEnded, bridgeLost };
+  return { command, guard, contains, humanCommand, ownerEnded, bridgeLost, storageHealth: () => store.storageHealth() };
 }

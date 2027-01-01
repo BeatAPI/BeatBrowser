@@ -1,6 +1,7 @@
 // [INPUT] Local task records, live tabs and Chrome debug-target identities.
 // [OUTPUT] Durable metadata and conservatively recovered, paused tasks.
 // [POS] TaskSpace storage. [PROTOCOL] No cookies, page bodies or raw URLs persisted.
+import { createResilientStorage } from './resilient-storage.js';
 const KEY = 'beatTaskSpaces';
 const ARCHIVE = 'beatTaskArchive';
 const TERMINAL = new Set(['finished','stopped']);
@@ -24,7 +25,8 @@ export async function pageFingerprint(url) {
   return Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2,'0')).join('');
 }
 
-export function createTaskStore(chrome, {now=Date.now, timeoutMs=DEFAULT_STORE_TIMEOUT_MS}={}) {
+export function createTaskStore(chrome, {now=Date.now, timeoutMs=DEFAULT_STORE_TIMEOUT_MS, storage}={}) {
+  const localStore = storage || createResilientStorage(chrome, { now });
   let initialized = null;
   let cache = null;
   let storageQueue = Promise.resolve();
@@ -63,8 +65,10 @@ export function createTaskStore(chrome, {now=Date.now, timeoutMs=DEFAULT_STORE_T
 
   async function commitSnapshot(snapshotObj = cache || {}) {
     const snapshot = structuredClone(snapshotObj);
-    await timed(chrome.storage.local.set({[ARCHIVE]:{version:2,tasks:snapshot}}), 'chrome.storage.local.set');
-    await timed(chrome.storage.session.set({[KEY]:snapshot}), 'chrome.storage.session.set');
+    await localStore.set({[ARCHIVE]:{version:2,tasks:snapshot}}, {timeoutMs});
+    if (chrome.storage?.session?.set) {
+      await timed(chrome.storage.session.set({[KEY]:snapshot}), 'chrome.storage.session.set').catch(() => {});
+    }
   }
 
   async function persist(spaces, changedTabId) {
@@ -116,11 +120,11 @@ export function createTaskStore(chrome, {now=Date.now, timeoutMs=DEFAULT_STORE_T
   async function archiveEmpty(space) {
     return enqueueArchive(async () => {
       const key = 'beatEmptyTaskHistory';
-      const prior = (await timed(chrome.storage.local.get(key), 'chrome.storage.local.get'))[key] || [];
+      const prior = (await localStore.get(key, {timeoutMs}))[key] || [];
       const receipt = {id:space.id, label:space.label, state:space.state, reason:space.pauseReason, archivedAt:now()};
-      await timed(
-        chrome.storage.local.set({[key]:[receipt, ...prior.filter(item => item.id !== space.id)].slice(0,32)}),
-        'chrome.storage.local.set',
+      await localStore.set(
+        {[key]:[receipt, ...prior.filter(item => item.id !== space.id)].slice(0,32)},
+        {timeoutMs},
       );
     });
   }
@@ -192,10 +196,12 @@ export function createTaskStore(chrome, {now=Date.now, timeoutMs=DEFAULT_STORE_T
   }
 
   async function initialize() {
-    const session=(await timed(chrome.storage.session.get(KEY), 'chrome.storage.session.get'))[KEY];
+    const session = chrome.storage?.session?.get
+      ? (await timed(chrome.storage.session.get(KEY), 'chrome.storage.session.get').catch(() => ({})))?.[KEY]
+      : null;
     let tasks=session ? structuredClone(session) : null;
     if(!tasks) {
-      const saved=(await timed(chrome.storage.local.get(ARCHIVE), 'chrome.storage.local.get'))[ARCHIVE];
+      const saved=(await localStore.get(ARCHIVE, {timeoutMs}))?.[ARCHIVE];
       tasks=[1,2].includes(saved?.version)?structuredClone(saved.tasks || {}):{};
       if (Object.keys(tasks).length) {
         const [tabs,identities,groups]=await Promise.all([
@@ -237,6 +243,8 @@ export function createTaskStore(chrome, {now=Date.now, timeoutMs=DEFAULT_STORE_T
     saveSpace,
     removeSpace,
     archiveEmpty,
+    storageHealth: () => localStore.getHealth(),
+    storageDiagnostic: () => localStore.getDiagnostic(),
     async retry(s){
       const [tabs,identities]=await Promise.all([
         timed(chrome.tabs.query({}), 'chrome.tabs.query'),

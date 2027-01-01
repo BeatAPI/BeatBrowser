@@ -1,10 +1,12 @@
 // [INPUT] Live Chrome tabs, BeatBrowser tab groups and existing page associations.
 // [OUTPUT] Inspectable non-task pages with explicitly confirmed, bounded cleanup.
 // [POS] Popup/sidebar inventory. [PROTOCOL] Never infer task state from a tab group.
-export function createWorkspacePages(chrome, taskSpaces) {
+export function createWorkspacePages(chrome, taskSpaces, { storage } = {}) {
+  const localStore = storage || chrome.storage.local;
   async function list() {
     const [tabs, groups, stored, tasks] = await Promise.all([
-      chrome.tabs.query({}), chrome.tabGroups.query({}), chrome.storage.local.get(null),
+      chrome.tabs.query({}), chrome.tabGroups.query({}),
+      Promise.resolve().then(() => localStore.get(null)).catch(() => ({})),
       taskSpaces.humanCommand({action:'list'}),
     ]);
     const taskTabs = new Set(tasks.spaces.flatMap(s => s.pages.map(p => p.tabId)));

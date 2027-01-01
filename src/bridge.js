@@ -226,6 +226,7 @@ export function startBridge({ port = DEFAULT_PORT, token = newToken(), writeInfo
       ws.extVersion = msg.version || '?';
       ws.chromeVersion = msg.chrome || '?';
       ws.headless = !!msg.headless;
+      ws.storageHealth = sanitizeStorageHealth(msg.storage);
       
       
       ws.instanceId = msg.instanceId || `ext:${msg.extId || '?'}`;
@@ -253,6 +254,9 @@ export function startBridge({ port = DEFAULT_PORT, token = newToken(), writeInfo
       
       if (ws.extVersion !== VERSION) {
         log(`WARNING: version mismatch: extension ${ws.extVersion} vs bridge ${VERSION}. Reload the extension at chrome://extensions`);
+      }
+      if (ws.storageHealth?.degraded) {
+        log(`WARNING: extension storage degraded (${ws.storageHealth.backend}): ${ws.storageHealth.lastError || ws.storageHealth.warning}`);
       }
       log(`extension connected (${extLabel(ws)})`);
       
@@ -291,10 +295,12 @@ export function startBridge({ port = DEFAULT_PORT, token = newToken(), writeInfo
         extensionOnline: !!ext,
         extensionVersion: ext?.extVersion,
         versionMismatch: !!ext && ext.extVersion !== VERSION,
+        ...(ext?.storageHealth?.degraded ? { storage: ext.storageHealth } : {}),
         
         
         extensions: liveExtensions().map((e) => ({
           chrome: e.chromeVersion, version: e.extVersion, headless: e.headless, primary: e === ext,
+          ...(e.storageHealth?.degraded ? { storage: e.storageHealth } : {}),
         })),
       });
       return;
@@ -501,7 +507,23 @@ export function startBridge({ port = DEFAULT_PORT, token = newToken(), writeInfo
       return;
     }
 
-    if (msg.type === 'event' && extensions.has(ws)) broadcast(msg);
+    if (msg.type === 'event' && extensions.has(ws)) {
+      if (msg.event === 'storage_health') {
+        const next = sanitizeStorageHealth(msg.storage);
+        if (next) {
+          const prevDegraded = !!ws.storageHealth?.degraded;
+          ws.storageHealth = next;
+          if (next.degraded && !prevDegraded) {
+            log(`WARNING: extension storage degraded (${next.backend}): ${next.lastError || next.warning}`);
+          } else if (!next.degraded && prevDegraded) {
+            log(`extension storage recovered (${extLabel(ws)})`);
+          }
+          broadcast({ type: 'event', event: 'storage_health', storage: next });
+        }
+        return;
+      }
+      broadcast(msg);
+    }
   }
 
   
@@ -640,4 +662,22 @@ export function redactFastParams(params) {
   if (/^e[1-9]\d{0,5}$/.test(params?.ref || '')) out.ref = params.ref;
   if (/^s\d{1,12}$/.test(params?.snapshotId || '')) out.snapshotId = params.snapshotId;
   return out;
+}
+
+function sanitizeStorageHealth(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const degraded = raw.degraded === true;
+  return {
+    status: degraded ? 'degraded' : 'ok',
+    degraded,
+    backend: typeof raw.backend === 'string' ? raw.backend.slice(0, 32) : (degraded ? 'memory' : 'local'),
+    degradedSince: Number.isFinite(raw.degradedSince) ? raw.degradedSince : null,
+    lastFailureAt: Number.isFinite(raw.lastFailureAt) ? raw.lastFailureAt : null,
+    recoveredAt: Number.isFinite(raw.recoveredAt) ? raw.recoveredAt : null,
+    consecutiveFailures: Number.isInteger(raw.consecutiveFailures) && raw.consecutiveFailures >= 0 ? raw.consecutiveFailures : 0,
+    nextRetryAt: Number.isFinite(raw.nextRetryAt) ? raw.nextRetryAt : null,
+    pendingSyncKeys: Number.isInteger(raw.pendingSyncKeys) && raw.pendingSyncKeys >= 0 ? raw.pendingSyncKeys : 0,
+    lastError: typeof raw.lastError === 'string' ? raw.lastError.slice(0, 200) : null,
+    warning: typeof raw.warning === 'string' ? raw.warning.slice(0, 240) : null,
+  };
 }

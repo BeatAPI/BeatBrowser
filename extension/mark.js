@@ -426,7 +426,7 @@
 
   function setExpanded(on) {
     expanded = !!on;
-    try { chrome.storage.local.set({ dockOpen: expanded }); } catch {  }
+    try { chrome.storage.local.set({ dockOpen: expanded })?.catch?.(() => {}); } catch {  }
     render();
   }
 

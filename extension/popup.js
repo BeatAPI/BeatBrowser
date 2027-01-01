@@ -30,13 +30,18 @@ document.getElementById('ver').textContent = 'v' + chrome.runtime.getManifest().
 function render(connected, r = {}) {
   dot.classList.toggle('on', connected);
   const mismatch = connected && r.bridge && r.bridge !== chrome.runtime.getManifest().version;
+  const storageDegraded = connected && !mismatch && !!r.storage?.degraded;
   state.textContent = t(mismatch ? 'Update required' : connected ? 'Connected' : 'Disconnected');
   btn.hidden = connected;
   btn.disabled = false;
   btn.textContent = t('Reconnect');
 
-  conntip.textContent = mismatch ? t('Reload the extension and restart your agent.') : connected ? '' : t('Open your agent to connect.');
-  conntip.hidden = connected && !mismatch;
+  conntip.textContent = mismatch
+    ? t('Reload the extension and restart your agent.')
+    : storageDegraded
+      ? t('Local storage fallback active; retrying automatically.')
+      : connected ? '' : t('Open your agent to connect.');
+  conntip.hidden = connected && !mismatch && !storageDegraded;
 }
 
 function refreshConnection() {
@@ -64,7 +69,10 @@ function renderL2(on) {
   l2state.textContent = t('Precise input');
 }
 
-chrome.storage.local.get('l2Disabled', ({ l2Disabled }) => renderL2(!l2Disabled));
+chrome.storage.local.get('l2Disabled', (res = {}) => {
+  void chrome.runtime.lastError;
+  renderL2(!res.l2Disabled);
+});
 
 const markbtn = document.getElementById('markbtn');
 const markstate = document.getElementById('markstate');
@@ -105,22 +113,31 @@ function refreshMark() {
 refreshMark();
 
 markbtn.onclick = () => {
-  chrome.storage.local.get('markDisabled', ({ markDisabled }) => {
-    chrome.storage.local.set({ markDisabled: !markDisabled }, () => {
+  chrome.storage.local.get('markDisabled', (res = {}) => {
+    void chrome.runtime.lastError;
+    chrome.storage.local.set({ markDisabled: !res.markDisabled }, () => {
+      void chrome.runtime.lastError;
       chrome.runtime.sendMessage({ __hcPopup: 'markSync' }, () => refreshMark());
     });
   });
 };
 
 l2btn.onclick = () => {
-  chrome.storage.local.get('l2Disabled', ({ l2Disabled }) => {
-    const turningOff = !l2Disabled;
+  chrome.storage.local.get('l2Disabled', (res = {}) => {
+    void chrome.runtime.lastError;
+    const turningOff = !res.l2Disabled;
     if (turningOff) {
       chrome.runtime.sendMessage({ __hcPopup: 'detachAll' }, () => {
-        chrome.storage.local.set({ l2Disabled: true }, () => renderL2(false));
+        chrome.storage.local.set({ l2Disabled: true }, () => {
+          void chrome.runtime.lastError;
+          renderL2(false);
+        });
       });
     } else {
-      chrome.storage.local.set({ l2Disabled: false }, () => renderL2(true));
+      chrome.storage.local.set({ l2Disabled: false }, () => {
+        void chrome.runtime.lastError;
+        renderL2(true);
+      });
     }
   });
 };

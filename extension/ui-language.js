@@ -174,7 +174,8 @@
   "Address": "地址",
   "BeatBrowser · Completed": "BeatBrowser · 已完成",
   "BeatBrowser · Review": "BeatBrowser · 待确认",
-  "BeatBrowser · Progress": "BeatBrowser · 新进展"
+  "BeatBrowser · Progress": "BeatBrowser · 新进展",
+  "Local storage fallback active; retrying automatically.": "本地存储暂时降级为内存模式，正在自动重试恢复。"
 };
   const resolve = (saved, browser = globalThis.chrome?.i18n?.getUILanguage?.() || globalThis.navigator?.language || 'en') =>
     ['zh', 'en'].includes(saved) ? saved : /^zh(?:-|$)/i.test(browser) ? 'zh' : 'en';
@@ -183,8 +184,12 @@
     return value.replace(/\{(\w+)\}/g, (match, name) => Object.hasOwn(params, name) ? String(params[name]) : match);
   };
   const read = async () => {
-    const saved = await globalThis.chrome?.storage?.local?.get('uiLanguage');
-    return resolve(saved?.uiLanguage);
+    try {
+      const saved = await globalThis.chrome?.storage?.local?.get('uiLanguage');
+      return resolve(saved?.uiLanguage);
+    } catch {
+      return resolve(undefined);
+    }
   };
   globalThis.BeatBrowserUI = Object.freeze({resolve, text, read, keys: Object.freeze(Object.keys(chinese))});
 })();

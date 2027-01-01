@@ -39,7 +39,7 @@ try {
     'src/cli.js', 'src/agents.json', 'src/browser.js', 'src/remote/cli.js', 'src/remote/server.js',
     'src/remote/store.js', 'src/remote/backend.js', 'docs/REMOTE.md', 'docs/REMOTE.zh-CN.md',
     'docs/AGENT_DIRECTORY.md', 'docs/AGENT_DIRECTORY.zh-CN.md',
-    'extension/spaces.js', 'extension/task-store.js', 'extension/panel.html', 'extension/workspace.css',
+    'extension/spaces.js', 'extension/task-store.js', 'extension/resilient-storage.js', 'extension/panel.html', 'extension/workspace.css',
     'extension/content-transport.js', 'extension/write-evidence.js',
     'docs/TASKSPACES.md', 'docs/JAVASCRIPT.md', 'extension/manifest.json', 'extension/background.js',
     'media/hero.webp', 'media/compare-agents.webp', 'media/architecture.png', 'media/architecture.svg', 'docs/COMPARISON.md', 'docs/DEMO.md',

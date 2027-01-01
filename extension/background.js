@@ -6,18 +6,24 @@ const uiText = async key => globalThis.BeatBrowserUI.text(key, await globalThis.
 //
 
 import * as cdp from './cdp.js';
+import { createResilientStorage } from './resilient-storage.js';
 import { createSpaces } from './spaces.js';
 import { createWorkspacePages } from './workspace-pages.js';
 import { createContentTransport } from './content-transport.js';
 import { createWriteEvidence, writesText } from './write-evidence.js';
+const localStore = createResilientStorage(chrome, {
+  onStateChange: (storage) => {
+    void emit('storage_health', { storage }).catch(() => {});
+  },
+});
 const writeEvidence = createWriteEvidence(chrome);
 const networkReader = createNetworkReader(chrome, cdp, waitForReady);
 const readBudget = createReadBudget();
 chrome.tabs.onRemoved.addListener(id => readBudget.forget(id));
-const taskSpaces = createSpaces(chrome, cdp, { releaseCapture: id => networkReader.release(id) });
+const taskSpaces = createSpaces(chrome, cdp, { releaseCapture: id => networkReader.release(id), storage: localStore });
 import { createNetworkReader } from './network.js';
 import { createReadBudget } from './read-budget.js';
-const workspacePages = createWorkspacePages(chrome, taskSpaces);
+const workspacePages = createWorkspacePages(chrome, taskSpaces, { storage: localStore });
 import { matchChallenge, hostOf, hostMatches, L2_ORIGINS_SEED } from './risk.js';
 import { CRED_URL, redactCreds } from './redact.js';
 import { identityOf, stripMarkPrefix } from './identity.js';
@@ -118,11 +124,12 @@ async function connected() {
 }
 
 async function connState() {
+  const storage = localStore.getHealth();
   if (directWs?.readyState === 1 && Date.now() - directLastRx <= DIRECT_DEAD_MS) {
-    return { connected: true, lastRx: directLastRx, bridge: directBridgeVersion, leg: 'direct' };
+    return { connected: true, lastRx: directLastRx, bridge: directBridgeVersion, leg: 'direct', storage };
   }
   const r = await chrome.runtime.sendMessage({ __hcBridge: 'status' }).catch(() => null);
-  return { connected: !!r?.connected, lastRx: r?.lastRx || directLastRx || 0, bridge: r?.bridge || '', leg: 'offscreen', offscreenError: offscreenFailed };
+  return { connected: !!r?.connected, lastRx: r?.lastRx || directLastRx || 0, bridge: r?.bridge || '', leg: 'offscreen', offscreenError: offscreenFailed, storage };
 }
 
 function noteBridgeVersion(v) {
@@ -151,10 +158,10 @@ let iidCache = null;
 async function instanceId() {
   if (iidCache) return iidCache;
   try {
-    const { hcInstanceId } = await chrome.storage.local.get('hcInstanceId');
+    const { hcInstanceId } = await localStore.get('hcInstanceId');
     if (hcInstanceId) return (iidCache = hcInstanceId);
     const fresh = crypto.randomUUID();
-    await chrome.storage.local.set({ hcInstanceId: fresh });
+    await localStore.set({ hcInstanceId: fresh });
     return (iidCache = fresh);
   } catch {
     return null;   
@@ -194,6 +201,7 @@ async function connectDirectOnce() {
           type: 'hello', role: 'extension', extId: chrome.runtime.id,
           version: chrome.runtime.getManifest().version,
           instanceId: iid, headless: isHeadless(),
+          storage: localStore.getHealth(),
           chrome: (navigator.userAgent.match(/Chrome\/([\d.]+)/) || [])[1], v: 1,
         }));
         sock.onmessage = (ev) => {
@@ -380,7 +388,7 @@ async function coachNote(sid, cmd) {
 async function multiLineNote(sid, explicitTab, cmd, resolved) {
   if (!sid || explicitTab || NO_SLOT_CMDS.has(cmd)) return '';
   try {
-    const { [regKey(sid)]: mine = [] } = await chrome.storage.local.get(regKey(sid));
+    const { [regKey(sid)]: mine = [] } = await localStore.get(regKey(sid));
     if (mine.length < 2) return '';
     const key = `multiWarn:${sid}`;
     const { [key]: last = 0 } = await chrome.storage.session.get(key);
@@ -421,15 +429,15 @@ const SLOT_CAP = 32;
 const liveOf = (ctx) => new Set(Array.isArray(ctx?.live) ? ctx.live : []);
 
 async function liveOwnersOf(tabId, exceptSid, live) {
-  const all = await chrome.storage.local.get(null);
+  const all = await localStore.get(null);
   return sidsOnTab(all, tabId).filter((sid) => sid !== exceptSid && live.has(sid));
 }
 
 async function claimTab(sid, tabId, ctx) {
   if (!sid) return;
   const key = agentTabKey(sid);
-  const { [key]: prev } = await chrome.storage.local.get(key);
-  await chrome.storage.local.set({ [key]: tabId, [`slotTouch:${sid}`]: Date.now() });
+  const { [key]: prev } = await localStore.get(key);
+  await localStore.set({ [key]: tabId, [`slotTouch:${sid}`]: Date.now() });
   await registerTab(sid, tabId);   
   
   
@@ -439,7 +447,7 @@ async function claimTab(sid, tabId, ctx) {
   
   
   if (prev && prev !== tabId) void syncMark(prev);
-  const all = await chrome.storage.local.get(null);
+  const all = await localStore.get(null);
   const slots = Object.keys(all).filter((k) => k.startsWith('agentTab:')).map((k) => k.slice('agentTab:'.length));
   if (slots.length <= SLOT_CAP) return;
   const live = liveOf(ctx);
@@ -447,7 +455,7 @@ async function claimTab(sid, tabId, ctx) {
     .filter((s) => !live.has(s))
     .sort((a, b) => (all[`slotTouch:${a}`] || 0) - (all[`slotTouch:${b}`] || 0))
     .slice(0, slots.length - SLOT_CAP);
-  if (victims.length) await chrome.storage.local.remove(victims.flatMap((s) => [agentTabKey(s), `slotTouch:${s}`, `agentGroup:${s}`, regKey(s)]));
+  if (victims.length) await localStore.remove(victims.flatMap((s) => [agentTabKey(s), `slotTouch:${s}`, `agentGroup:${s}`, regKey(s)]));
 }
 
 //
@@ -463,9 +471,9 @@ const REG_CAP = 16;
 async function registerTab(sid, tabId) {
   if (!sid || !tabId) return;
   const key = regKey(sid);
-  const { [key]: list = [] } = await chrome.storage.local.get(key);
+  const { [key]: list = [] } = await localStore.get(key);
   if (list.includes(tabId)) return;
-  await chrome.storage.local.set({ [key]: [...list, tabId].slice(-REG_CAP), [`slotTouch:${sid}`]: Date.now() });
+  await localStore.set({ [key]: [...list, tabId].slice(-REG_CAP), [`slotTouch:${sid}`]: Date.now() });
 }
 
 function sidsOnTab(all, tabId) {
@@ -478,17 +486,17 @@ function sidsOnTab(all, tabId) {
 }
 
 const labelKey = (tabId) => `tabLabel:${tabId}`;
-const getLabel = async (tabId) => (await chrome.storage.local.get(labelKey(tabId)))[labelKey(tabId)] || '';
+const getLabel = async (tabId) => (await localStore.get(labelKey(tabId)))[labelKey(tabId)] || '';
 
 async function getActiveTabId(sid, ctx) {
   if (sid !== undefined) {
     const key = agentTabKey(sid);
-    const { [key]: mine } = await chrome.storage.local.get(key);
+    const { [key]: mine } = await localStore.get(key);
     if (mine) {
-      try { await chrome.tabs.get(mine); return mine; } catch { await chrome.storage.local.remove([key, `slotTouch:${sid}`]); } 
+      try { await chrome.tabs.get(mine); return mine; } catch { await localStore.remove([key, `slotTouch:${sid}`]); } 
     }
   }
-  const { activeTabId } = await chrome.storage.local.get('activeTabId');
+  const { activeTabId } = await localStore.get('activeTabId');
   if (activeTabId) {
     let tab = null;
     try { tab = await chrome.tabs.get(activeTabId); } catch {  }
@@ -513,7 +521,7 @@ async function getActiveTabId(sid, ctx) {
   }
   throw err('NO_TAB', 'There is no controlled tab yet; open one first with tabs(action:"new", url:…)');
 }
-const setActiveTabId = (id) => chrome.storage.local.set({ activeTabId: id });
+const setActiveTabId = (id) => localStore.set({ activeTabId: id });
 
 async function resolveTab(tabId, sid, ctx) {
   if (tabId) {
@@ -537,7 +545,7 @@ const LIVE_SIDS = 'liveSids';
 const MARKED_TABS = 'markedTabs';                 
 const sidClientKey = (sid) => `sidClient:${sid}`; 
 
-const markEnabled = async () => !(await chrome.storage.local.get('markDisabled')).markDisabled;
+const markEnabled = async () => !(await localStore.get('markDisabled')).markDisabled;
 
 const knownClients = new Map();
 let knownLive;
@@ -559,17 +567,17 @@ async function noteSession(sid, client, live) {
   } catch { /* Retry a failed session update on the next command. */ }
 }
 
-const liveList = async () => (await chrome.storage.session.get(LIVE_SIDS))[LIVE_SIDS] || [];
+const liveList = async () => (await chrome.storage.session.get(LIVE_SIDS).catch(() => ({})))[LIVE_SIDS] || [];
 
 //
 
 async function ownersOfTab(tabId) {
   const lives = new Set(await liveList());
   if (!lives.size) return [];
-  const all = await chrome.storage.local.get(null);
+  const all = await localStore.get(null);
   const sids = sidsOnTab(all, tabId).filter((sid) => lives.has(sid));
   if (!sids.length) return [];
-  const clients = await chrome.storage.session.get(sids.map(sidClientKey));
+  const clients = await chrome.storage.session.get(sids.map(sidClientKey)).catch(() => ({}));
   return sids.map((sid) => identityOf(sid, clients[sidClientKey(sid)]));
 }
 
@@ -631,12 +639,14 @@ async function panelData(owners) {
 }
 
 async function noteMarked(tabId, on) {
-  const { [MARKED_TABS]: list = [] } = await chrome.storage.session.get(MARKED_TABS);
-  const has = list.includes(tabId);
-  if (on === has) return;
-  await chrome.storage.session.set({
-    [MARKED_TABS]: on ? [...list, tabId].slice(-64) : list.filter((t) => t !== tabId),
-  });
+  try {
+    const { [MARKED_TABS]: list = [] } = await chrome.storage.session.get(MARKED_TABS);
+    const has = list.includes(tabId);
+    if (on === has) return;
+    await chrome.storage.session.set({
+      [MARKED_TABS]: on ? [...list, tabId].slice(-64) : list.filter((t) => t !== tabId),
+    });
+  } catch {  }
 }
 
 //
@@ -650,7 +660,7 @@ async function syncGroup(tabId) {
     if (await taskSpaces.contains(tabId)) return;
     const tab = await chrome.tabs.get(tabId);
     if (tab.groupId === -1) return;
-    const all = await chrome.storage.local.get(null);
+    const all = await localStore.get(null);
     for (const [key, id] of Object.entries(all)) {
       if (!key.startsWith('agentGroup:') || id !== tab.groupId) continue;
       const group = await chrome.tabGroups.get(id).catch(() => null);
@@ -668,8 +678,8 @@ async function syncGroup(tabId) {
 async function resyncMarks() {
   try {
     const [all, sess] = await Promise.all([
-      chrome.storage.local.get(null),
-      chrome.storage.session.get(MARKED_TABS),
+      localStore.get(null),
+      chrome.storage.session.get(MARKED_TABS).catch(() => ({})),
     ]);
     const tabs = new Set(Object.entries(all).filter(([k]) => k.startsWith(SLOT_PREFIX)).map(([, v]) => v));
     for (const [k, v] of Object.entries(all)) {
@@ -751,8 +761,8 @@ async function ensureContent(tabId, frameId = 0) {
 //
 
 const frameSnapKey = (tabId) => `frames:${tabId}`;
-const getFrameSnaps = async (tabId) => (await chrome.storage.session.get(frameSnapKey(tabId)))[frameSnapKey(tabId)] || null;
-const setFrameSnaps = (tabId, snaps) => chrome.storage.session.set({ [frameSnapKey(tabId)]: snaps });
+const getFrameSnaps = async (tabId) => (await chrome.storage.session.get(frameSnapKey(tabId)).catch(() => ({})))[frameSnapKey(tabId)] || null;
+const setFrameSnaps = (tabId, snaps) => chrome.storage.session.set({ [frameSnapKey(tabId)]: snaps }).catch(() => {});
 
 async function listFrames(tabId) {
   try {
@@ -935,7 +945,7 @@ let l2OriginsCache = null;
 async function learnedL2Origins() {
   if (l2OriginsCache) return l2OriginsCache;
   let stored = {};
-  try { ({ [L2_ORIGINS_KEY]: stored = {} } = await chrome.storage.local.get(L2_ORIGINS_KEY)); } catch {  }
+  try { ({ [L2_ORIGINS_KEY]: stored = {} } = await localStore.get(L2_ORIGINS_KEY)); } catch {  }
   l2OriginsCache = stored;
   return stored;
 }
@@ -954,7 +964,7 @@ async function rememberL2Origin(url, why) {
   if (m[h]) return false;
   m[h] = { at: Date.now(), why: String(why).slice(0, 60) };
   l2OriginsCache = m;
-  try { await chrome.storage.local.set({ [L2_ORIGINS_KEY]: m }); } catch {  }
+  try { await localStore.set({ [L2_ORIGINS_KEY]: m }); } catch {  }
   return true;
 }
 
@@ -1064,8 +1074,13 @@ async function driftNote(tabId, sid) {
   const key = seenKey(sid, tabId);
   let now;
   try { now = (await chrome.tabs.get(tabId)).url; } catch { return ''; }
-  const { [key]: was } = await chrome.storage.session.get(key);
-  await chrome.storage.session.set({ [key]: now });
+  let was;
+  try {
+    ({ [key]: was } = await chrome.storage.session.get(key));
+    await chrome.storage.session.set({ [key]: now });
+  } catch {
+    return '';
+  }
   if (!was || was === now) return '';
   return `⚠️ This tab's address changed, and not because of this action:\n`
     + `   was: ${was}\n   now: ${now}\n`
@@ -1085,13 +1100,16 @@ const RECENT_TABS = 'recentTabs';
 const RECENT_CAP = 20;
 
 chrome.tabs.onCreated.addListener(async (tab) => {
-  const { [RECENT_TABS]: list = [] } = await chrome.storage.session.get(RECENT_TABS);
-  list.push({ id: tab.id, opener: tab.openerTabId, win: tab.windowId, at: Date.now() });
-  await chrome.storage.session.set({ [RECENT_TABS]: list.slice(-RECENT_CAP) });
+  try {
+    const { [RECENT_TABS]: list = [] } = await chrome.storage.session.get(RECENT_TABS);
+    list.push({ id: tab.id, opener: tab.openerTabId, win: tab.windowId, at: Date.now() });
+    await chrome.storage.session.set({ [RECENT_TABS]: list.slice(-RECENT_CAP) });
+  } catch {  }
 });
 
 async function childOpenedSince(openerId, since) {
-  const { [RECENT_TABS]: list = [] } = await chrome.storage.session.get(RECENT_TABS);
+  let list = [];
+  try { ({ [RECENT_TABS]: list = [] } = await chrome.storage.session.get(RECENT_TABS)); } catch { return null; }
   const fresh = list.filter((r) => r.at >= since && r.id !== openerId);
   if (!fresh.length) return null;
 
@@ -1103,7 +1121,7 @@ async function childOpenedSince(openerId, since) {
   if (!hit) return null;
 
   
-  await chrome.storage.session.set({ [RECENT_TABS]: list.filter((r) => r.id !== hit.id) });
+  await chrome.storage.session.set({ [RECENT_TABS]: list.filter((r) => r.id !== hit.id) }).catch(() => {});
   try {
     const tab = await chrome.tabs.get(hit.id);
     return { ...tab, how: hit.opener === openerId ? 'opener' : 'window' };
@@ -2185,16 +2203,17 @@ const HANDLERS = {
 
   async tabs(p, tabId, ctx) {
     const sid = ctx?.sid;
+    const storageLocal = typeof localStore !== 'undefined' ? localStore : chrome.storage.local;
     if (p.action === 'list') {
       const live = liveOf(ctx);
       const [all, mineSlot] = await Promise.all([
         chrome.tabs.query({}),
-        chrome.storage.local.get(sid === undefined ? 'activeTabId' : agentTabKey(sid)),
+        storageLocal.get(sid === undefined ? 'activeTabId' : agentTabKey(sid)),
       ]);
       const mine = mineSlot[sid === undefined ? 'activeTabId' : agentTabKey(sid)];
       
       
-      const slots = await chrome.storage.local.get(null);
+      const slots = await storageLocal.get(null);
       const taken = new Set();       
       const mineToo = new Set();     
       for (const t of all) {
@@ -2215,7 +2234,7 @@ const HANDLERS = {
     if (p.action === 'new') {
       const tab = await chrome.tabs.create({ url: p.url || 'about:blank', active: !!p.focus });
       const label = String(p.label || '').slice(0, 40);
-      if (label) await chrome.storage.local.set({ [labelKey(tab.id)]: label });
+      if (label) await storageLocal.set({ [labelKey(tab.id)]: label });
       await setActiveTabId(tab.id);   
       await claimTab(sid, tab.id, ctx);
       if (p.url) await waitForReady(tab.id, { expectNav: true });
@@ -2234,7 +2253,7 @@ const HANDLERS = {
       const id = await resolveTab(p.tabId, sid, ctx);
       const warn = await conflictNote(id, sid, ctx);
       const label = String(p.label || '').slice(0, 40);
-      if (label) await chrome.storage.local.set({ [labelKey(id)]: label });
+      if (label) await storageLocal.set({ [labelKey(id)]: label });
       await setActiveTabId(id);
       await claimTab(sid, id, ctx);
       if (p.focus) await chrome.tabs.update(id, { active: true });
@@ -2336,10 +2355,15 @@ const HANDLERS = {
   async status(p, _tabId, ctx) {
     const text = String(p.text || '').trim().slice(0, 80);
     const sid = ctx?.sid;
+    const storageLocal = typeof localStore !== 'undefined' ? localStore : chrome.storage.local;
     if (sid && text) {
-      await chrome.storage.session.set({ [intentKey(sid)]: { text, t: Date.now() } });
-      const { [agentTabKey(sid)]: tab } = await chrome.storage.local.get(agentTabKey(sid));
+      await chrome.storage.session.set({ [intentKey(sid)]: { text, t: Date.now() } }).catch(() => {});
+      const { [agentTabKey(sid)]: tab } = await storageLocal.get(agentTabKey(sid)).catch(() => ({}));
       if (tab) void syncMark(tab, { sid });
+    }
+    const storage = typeof localStore !== 'undefined' ? localStore.getDiagnostic() : null;
+    if (storage) {
+      return { text: `ok\n⚠️ ${storage.warning}`, storage };
     }
     return { text: 'ok' };
   },
@@ -2373,6 +2397,7 @@ chrome.runtime.onStartup.addListener(() => chrome.alarms.create('hc-keepalive', 
 cdp.reapOrphans();
 
 chrome.alarms?.onAlarm.addListener(async () => {
+  if (localStore.isDegraded()) void localStore.probeRecovery().catch(() => {});
   await ensureOffscreen();
   if (await connected()) return setBadge(true);
   
@@ -2386,22 +2411,26 @@ chrome.alarms?.onAlarm.addListener(async () => {
   setBadge(await connected());
 });
 chrome.tabs.onRemoved.addListener(async (tabId) => {
-  
-  const all = await chrome.storage.local.get(null);
-  const dead = Object.keys(all).filter((k) => (k === 'activeTabId' || k.startsWith('agentTab:')) && all[k] === tabId);
-  if (all[labelKey(tabId)] !== undefined) dead.push(labelKey(tabId));
-  if (dead.length) await chrome.storage.local.remove(dead);
-  
-  const shrunk = {};
-  for (const [k, v] of Object.entries(all)) {
-    if (k.startsWith(REG_PREFIX) && Array.isArray(v) && v.includes(tabId)) shrunk[k] = v.filter((t) => t !== tabId);
-  }
-  if (Object.keys(shrunk).length) await chrome.storage.local.set(shrunk);
-  const sess = await chrome.storage.session.get(null);
-  const gone = Object.keys(sess).filter((k) =>
-    (k.startsWith('seen:') && k.endsWith(':' + tabId)) || k === frameSnapKey(tabId));
-  if (gone.length) await chrome.storage.session.remove(gone);
-  await noteMarked(tabId, false);
+  const storageLocal = typeof localStore !== 'undefined' ? localStore : chrome.storage.local;
+  try {
+    const all = await storageLocal.get(null);
+    const dead = Object.keys(all).filter((k) => (k === 'activeTabId' || k.startsWith('agentTab:')) && all[k] === tabId);
+    if (all[labelKey(tabId)] !== undefined) dead.push(labelKey(tabId));
+    if (dead.length) await storageLocal.remove(dead);
+
+    const shrunk = {};
+    for (const [k, v] of Object.entries(all)) {
+      if (k.startsWith(REG_PREFIX) && Array.isArray(v) && v.includes(tabId)) shrunk[k] = v.filter((t) => t !== tabId);
+    }
+    if (Object.keys(shrunk).length) await storageLocal.set(shrunk);
+  } catch {  }
+  try {
+    const sess = await chrome.storage.session.get(null);
+    const gone = Object.keys(sess).filter((k) =>
+      (k.startsWith('seen:') && k.endsWith(':' + tabId)) || k === frameSnapKey(tabId));
+    if (gone.length) await chrome.storage.session.remove(gone);
+  } catch {  }
+  await Promise.resolve(noteMarked(tabId, false)).catch(() => {});
   emit('tab_closed', { tabId });
 });
 
@@ -2450,6 +2479,7 @@ chrome.runtime.onMessage.addListener((m, _s, sendResponse) => {
       version: chrome.runtime.getManifest().version,
       instanceId: iid,
       headless: isHeadless(),
+      storage: localStore.getHealth(),
     }));
     return true;   
   }
@@ -2485,8 +2515,8 @@ chrome.runtime.onMessage.addListener((m, _s, sendResponse) => {
   if (m.__hcPopup === 'sessions') {
     (async () => {
       try {
-        const [all, lives] = await Promise.all([chrome.storage.local.get(null), liveList()]);
-        const clients = await chrome.storage.session.get(lives.map(sidClientKey));
+        const [all, lives] = await Promise.all([localStore.get(null), liveList()]);
+        const clients = await chrome.storage.session.get(lives.map(sidClientKey)).catch(() => ({}));
         const rows = [];
         for (const sid of lives) {
           const tabId = all[agentTabKey(sid)];

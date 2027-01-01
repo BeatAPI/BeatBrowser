@@ -193,6 +193,7 @@ async function doctor({ json = false } = {}) {
     extensionOnline: false,
     extensionVersion: null,
     versionMismatch: false,
+    storage: null,
     extensions: [],
     hints: [],
     logs: { bridge: LOG_FILE, audit: AUDIT_FILE },
@@ -245,6 +246,7 @@ async function doctor({ json = false } = {}) {
     report.extensionOnline = !!r.extensionOnline;
     report.extensionVersion = r.extensionVersion || null;
     report.versionMismatch = !!r.versionMismatch;
+    report.storage = r.extensionOnline ? (r.storage || { status: 'ok', degraded: false }) : null;
     report.extensions = r.extensions || [];
     if (r.ok) {
       add('handshake', 'ok', `Handshake OK${r.extensionOnline ? ` · Chrome extension online (v${r.extensionVersion})` : ''}`);
@@ -260,6 +262,14 @@ async function doctor({ json = false } = {}) {
         'Load unpacked from the Extension path below (or click BeatBrowser → Reconnect). Disable any older browser-control extension first.');
     } else if (r.ok && r.extensionOnline) {
       add('extension_connected', 'ok', `Chrome extension online (v${r.extensionVersion})`);
+      if (r.storage?.degraded) {
+        add(
+          'extension_storage',
+          'warn',
+          `Chrome extension local storage degraded (${r.storage.backend || 'memory'} fallback): ${r.storage.lastError || r.storage.warning}`,
+          'Free disk space so Chrome storage can recover automatically; if LevelDB stays broken after space returns, restart Chrome.',
+        );
+      }
     }
   }
 
@@ -274,6 +284,7 @@ async function doctor({ json = false } = {}) {
   // Human output
   if (!json) {
     const ok = (s) => console.log(`  ✅ ${s}`);
+    const warn = (s, fix) => { console.log(`  ⚠️  ${s}`); if (fix) console.log(`     → ${fix}`); };
     const bad = (s, fix) => { console.log(`  ❌ ${s}`); if (fix) console.log(`     → ${fix}`); };
     console.log('\nbeat-browser doctor\n');
     console.log('Config directory');
@@ -281,8 +292,8 @@ async function doctor({ json = false } = {}) {
       c.status === 'ok' ? ok(c.message) : bad(c.message, c.hint);
     }
     console.log('\nBridge');
-    for (const c of report.checks.filter((x) => ['bridge', 'handshake', 'version', 'extension_connected'].includes(x.id))) {
-      c.status === 'ok' ? ok(c.message) : bad(c.message, c.hint);
+    for (const c of report.checks.filter((x) => ['bridge', 'handshake', 'version', 'extension_connected', 'extension_storage'].includes(x.id))) {
+      c.status === 'ok' ? ok(c.message) : c.status === 'warn' ? warn(c.message, c.hint) : bad(c.message, c.hint);
     }
     if ((report.extensions || []).length > 1) {
       console.log(`  ℹ️  ${report.extensions.length} Chrome instances are connected to the bridge:`);
@@ -397,7 +408,7 @@ function probe(info) {
       const m = JSON.parse(ev.data);
       ws.close();
       resolve(m.type === 'welcome'
-        ? { ok: true, extensionOnline: m.extensionOnline, extensionVersion: m.extensionVersion, versionMismatch: m.versionMismatch, extensions: m.extensions || [] }
+        ? { ok: true, extensionOnline: m.extensionOnline, extensionVersion: m.extensionVersion, versionMismatch: m.versionMismatch, storage: m.storage || null, extensions: m.extensions || [] }
         : { ok: false, error: JSON.stringify(m) });
     };
   });

@@ -81,6 +81,7 @@ async function connect() {
       
       instanceId: who.instanceId,
       headless: !!who.headless,
+      ...(who.storage ? { storage: who.storage } : {}),
       chrome: (navigator.userAgent.match(/Chrome\/([\d.]+)/) || [])[1],
       v: 1,
     };
