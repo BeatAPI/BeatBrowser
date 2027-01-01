@@ -69,6 +69,8 @@ test('one confirmed resume with the managed tab restores ordinary browsing', asy
   assert.equal((await d.send('spaces', confirmed, 'other')).data.code, 'SPACE_STOPPED');
   assert.equal((await d.send('spaces', {...confirmed, tabId: 99})).data.code, 'SPACE_STOPPED');
   assert.equal((await d.send('spaces', confirmed, 'a', 99)).data.code, 'SPACE_STOPPED');
+  assert.equal((await d.send('spaces', confirmed)).data.code, 'SPACE_STOPPED');
+  h.windowState.focused = false;
   const result = await d.send('spaces', confirmed);
   assert.equal(result.data.state, 'running', result.data.message);
   for (let i = 0; i < 2; i++) {
@@ -1162,4 +1164,183 @@ test('finish snapshots review-requested protection before mutating state and ret
   const closed = await h.spaces.humanCommand({ action: 'close', spaceId: s3.spaceId });
   assert.equal(closed.removed, 1);
   assert.equal(h.tabs.has(s3.tabId), false);
+});
+
+test('all user-paused spaces stay protected from default finish and idle discard until explicit resume', async () => {
+  const h = setup();
+  const discarded = [];
+  h.chrome.tabs.discard = async id => { discarded.push(id); };
+  await open(h);
+  h.tabs.get(8).active = false;
+  // Manual window focus pauses as user/window-focused; default finish must NOT close it.
+  Object.assign(h.windowState, { state: 'normal', focused: true });
+  h.listeners.focus(4);
+  await assert.rejects(h.spaces.guard(8, 'a'), /user/);
+  const finishedFocused = await h.spaces.command({ action: 'finish', spaceId: 'space-one' }, 'a');
+  assert.deepEqual(finishedFocused.receipt.retained, ['main']);
+  assert.equal(h.tabs.has(8), true);
+
+  // review-requested background tab must NOT be discarded by 1-minute maintenance sweep.
+  const h2 = setup();
+  const discarded2 = [];
+  h2.chrome.tabs.discard = async id => { discarded2.push(id); };
+  await open(h2);
+  h2.tabs.get(8).active = false;
+  await h2.spaces.command({ action: 'report', spaceId: 'space-one', message: 'Check form', needsConfirmation: true }, 'a');
+  h2.advance(60 * 1000);
+  await sweep(h2);
+  assert.deepEqual(discarded2, []);
+  assert.equal(h2.tabs.has(8), true);
+});
+
+test('retain never minimizes shared window and resume checks focused && active directly even for a single space', async () => {
+  const h = setupMulti();
+  const a = await h.spaces.command({ action: 'open', url: 'https://example.test/a', label: 'Solo' }, 'bot-a');
+  await h.spaces.humanCommand({ action: 'handoff', spaceId: a.spaceId });
+  h.windows.set(a.windowId, { id: a.windowId, state: 'normal', focused: true });
+  h.tabs.get(a.tabId).active = true;
+
+  // Even as the only space in the window, resume into a focused active tab must be rejected.
+  await assert.rejects(
+    h.spaces.command({ action: 'resume', spaceId: a.spaceId, userConfirmed: true }, 'bot-a'),
+    /active in a focused window/,
+  );
+
+  // Opening Space B after handoff + finish on A must NOT minimize the window the user is viewing.
+  await h.spaces.command({ action: 'finish', spaceId: a.spaceId }, 'bot-a');
+  assert.equal(h.tabs.has(a.tabId), true);
+  const minBefore = h.calls.filter(c => c[0] === 'window' && c[2].state === 'minimized').length;
+  const b = await h.spaces.command({ action: 'open', url: 'https://example.test/b', label: 'Next' }, 'bot-b');
+  assert.equal(b.windowId, a.windowId);
+  assert.equal(b.state, 'running');
+  assert.equal(h.calls.filter(c => c[0] === 'window' && c[2].state === 'minimized').length, minBefore);
+});
+
+test('adopt works through dispatcher and atomically reserves tabId against concurrent claims; finish-if-running forwards keep', async () => {
+  const h = setupMulti();
+  const d = dispatcher(h);
+  const a = await h.spaces.command({ action: 'open', url: 'https://example.test/a', label: 'A' }, 'bot-a');
+  const b = await h.spaces.command({ action: 'open', url: 'https://example.test/b', label: 'B' }, 'bot-b');
+  assert.equal(a.windowId, b.windowId);
+
+  // Valid same-window adopt passes background.js dispatcher without SPACE_STOPPED.
+  h.tabs.set(700, { id: 700, windowId: a.windowId, url: 'https://example.test/u1' });
+  const adopted = await d.send('spaces', { action: 'adopt', spaceId: a.spaceId, tabId: 700, pageLabel: 'user1', userConfirmed: true }, 'bot-a', 700);
+  assert.equal(adopted.ok, true, adopted.data?.message);
+  assert.ok(adopted.data.pages.some(p => p.tabId === 700));
+
+  // Concurrent adopt of the same tabId by Space A and Space B allows only one winner.
+  h.tabs.set(701, { id: 701, windowId: a.windowId, url: 'https://example.test/u2' });
+  const origGet = h.chrome.tabs.get;
+  h.chrome.tabs.get = async id => {
+    if (id === 701) await new Promise(r => setTimeout(r, 15));
+    return origGet(id);
+  };
+  const [r1, r2] = await Promise.allSettled([
+    h.spaces.command({ action: 'adopt', spaceId: a.spaceId, tabId: 701, pageLabel: 'raceA', userConfirmed: true }, 'bot-a'),
+    h.spaces.command({ action: 'adopt', spaceId: b.spaceId, tabId: 701, pageLabel: 'raceB', userConfirmed: true }, 'bot-b'),
+  ]);
+  h.chrome.tabs.get = origGet;
+  const fulfilled = [r1, r2].filter(r => r.status === 'fulfilled');
+  const rejected = [r1, r2].filter(r => r.status === 'rejected');
+  assert.equal(fulfilled.length, 1);
+  assert.equal(rejected.length, 1);
+  assert.match(rejected[0].reason.message, /already managed/);
+
+  // finish-if-running forwards explicit keep:'all' instead of dropping it.
+  const kept = await h.spaces.command({ action: 'finish-if-running', spaceId: b.spaceId, keep: 'all' }, 'bot-b');
+  assert.equal(kept.state, 'finished');
+  assert.deepEqual(kept.receipt.retained, ['main']);
+  assert.equal(h.tabs.has(b.tabId), true);
+});
+
+test('single Agent window is reused across reload and concurrent new-page + open', async () => {
+  const h = setupMulti();
+  const a = await h.spaces.command({ action: 'open', url: 'https://example.test/a', label: 'A' }, 'bot-a');
+  assert.equal(h.calls.filter(c => c[0] === 'create').length, 1);
+
+  // Reload clears in-memory agentWindowId and session cache; opening B must still reuse A's verified pure-task window.
+  const reloaded = h.reload();
+  const b = await reloaded.command({ action: 'open', url: 'https://example.test/b', label: 'B' }, 'bot-b');
+  assert.equal(b.windowId, a.windowId);
+  assert.equal(h.calls.filter(c => c[0] === 'create').length, 1);
+
+  // Concurrent new-page (before saveSpace finishes) + open must not treat the brand-new tab as unmanaged and spawn a duplicate window.
+  const origLocalSet = h.chrome.storage.local.set;
+  let delayedOnce = false;
+  h.chrome.storage.local.set = async x => {
+    if (!delayedOnce) {
+      delayedOnce = true;
+      await new Promise(r => setTimeout(r, 20));
+    }
+    return origLocalSet(x);
+  };
+  const [np, c] = await Promise.all([
+    reloaded.command({ action: 'new-page', spaceId: b.spaceId, pageLabel: 'extra', url: 'https://example.test/extra' }, 'bot-b'),
+    (async () => {
+      await new Promise(r => setTimeout(r, 5));
+      return reloaded.command({ action: 'open', url: 'https://example.test/c', label: 'C' }, 'bot-c');
+    })(),
+  ]);
+  h.chrome.storage.local.set = origLocalSet;
+  assert.equal(np.pages.length, 2);
+  assert.equal(c.windowId, a.windowId);
+  assert.equal(h.calls.filter(c => c[0] === 'create').length, 1);
+});
+
+test('syncSpaceGroup rebuilds from all live same-window members after ungrouping and drops stale groupId on cross-window relink + resume', async () => {
+  const h = setupMulti();
+  const groups = new Map();
+  let nextGroup = 1;
+  const groupUpdates = [];
+  h.chrome.tabs.group = async p => {
+    if (p.groupId != null && !groups.has(p.groupId)) throw new Error('No group with id');
+    const id = p.groupId ?? nextGroup++;
+    const winId = p.createProperties?.windowId ?? groups.get(id)?.windowId;
+    groups.set(id, { id, windowId: winId, title: groups.get(id)?.title || '', color: groups.get(id)?.color || 'blue' });
+    for (const tabId of p.tabIds) if (h.tabs.get(tabId)) h.tabs.get(tabId).groupId = id;
+    return id;
+  };
+  h.chrome.tabGroups.get = async id => groups.get(id) || null;
+  h.chrome.tabGroups.update = async (id, patch) => {
+    groupUpdates.push([id, patch]);
+    if (!groups.has(id)) throw new Error('No group with id');
+    Object.assign(groups.get(id), patch);
+  };
+  const spaces = createSpaces(h.chrome, h.cdp, { now: h.now, uuid: (() => { let n = 1; return () => `grp-${n++}`; })() });
+
+  const s = await spaces.command({ action: 'open', url: 'https://example.test/main', label: 'GroupTest' }, 'bot-g');
+  const firstGroup = s.groupId;
+  assert.equal(h.tabs.get(s.tabId).groupId, firstGroup);
+
+  // User ungroups main (group disappears), then agent adds a new page -> rebuilt group must include BOTH main and new page.
+  groups.delete(firstGroup);
+  h.tabs.get(s.tabId).groupId = -1;
+  const s2 = await spaces.command({ action: 'new-page', spaceId: s.spaceId, pageLabel: 'second', url: 'https://example.test/second' }, 'bot-g');
+  assert.notEqual(s2.groupId, firstGroup);
+  assert.equal(h.tabs.get(s2.pages[0].tabId).groupId, s2.groupId);
+  assert.equal(h.tabs.get(s2.pages[1].tabId).groupId, s2.groupId);
+
+  // After browser restart, relink into a new window (22) and resume -> must drop stale groupId and build a new group in window 22.
+  const staleGroupId = s2.groupId;
+  const restarted = createSpaces(h.chrome, h.cdp, { now: h.now });
+  h.held.clear();
+  // Simulate new target identities after restart so pages become missing, then relink both into window 22.
+  const recList = (await h.restart().humanCommand({ action: 'list' })).spaces;
+  assert.equal(recList[0].pages.length, 0);
+  h.windows.set(22, { id: 22, state: 'normal', focused: false });
+  h.tabs.set(220, { id: 220, windowId: 22, url: 'https://example.test/main', groupId: -1 });
+  h.tabs.set(221, { id: 221, windowId: 22, url: 'https://example.test/second', groupId: -1 });
+  const r = h.restart();
+  await r.humanCommand({ action: 'relink', spaceId: s.spaceId, pageLabel: 'main', tabId: 220, windowId: 22, url: 'https://example.test/main', userConfirmed: true });
+  await r.humanCommand({ action: 'relink', spaceId: s.spaceId, pageLabel: 'second', tabId: 221, windowId: 22, url: 'https://example.test/second', userConfirmed: true });
+  groupUpdates.length = 0;
+  const resumed = await r.humanCommand({ action: 'resume', spaceId: s.spaceId });
+  assert.equal(resumed.state, 'running');
+  assert.notEqual(resumed.groupId, staleGroupId);
+  assert.equal(groups.get(resumed.groupId).windowId, 22);
+  assert.equal(h.tabs.get(220).groupId, resumed.groupId);
+  assert.equal(h.tabs.get(221).groupId, resumed.groupId);
+  assert.equal(groupUpdates.some(([id]) => id === staleGroupId), false, 'Must never update stale groupId from old window');
+  void restarted;
 });

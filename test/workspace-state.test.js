@@ -94,3 +94,57 @@ test('refreshActionBadge shows orange numeric badge for needs-attention spaces a
  assert.equal(badge.text, '');
  assert.equal(badge.title, 'BeatBrowser');
 });
+
+test('decorateSpaceList aligns ask, thumbnail, page metadata, and targetPageLabel to the exact ask tab', async () => {
+ const src = readFileSync(new URL('../extension/background.js', import.meta.url), 'utf8');
+ const start = src.indexOf('async function decorateSpaceList(');
+ const end = src.indexOf('chrome.runtime.onMessage.addListener(');
+ const tabs = new Map([
+  [100, { id: 100, windowId: 10, title: 'Main tab', url: 'https://main.example/home', favIconUrl: 'https://main.example/favicon.ico' }],
+  [101, { id: 101, windowId: 10, title: 'Captcha tab', url: 'https://auth.example/verify', favIconUrl: 'https://auth.example/favicon.ico' }],
+ ]);
+ const activeAsks = new Map([[101, { tabId: 101, prompt: 'Solve captcha', title: 'Verify', botName: 'Codex' }]]);
+ const tabThumbnails = new Map([
+  [100, { dataUrl: 'data:image/jpeg;base64,MAIN', at: 1 }],
+  [101, { dataUrl: 'data:image/jpeg;base64,AUTH', at: 2 }],
+ ]);
+ const decorateSpaceList = vm.runInNewContext(src.slice(start, end) + '\ndecorateSpaceList', {
+  chrome: { tabs: { get: async id => tabs.get(id) } },
+  activeAsks,
+  tabThumbnails,
+  stripMarkPrefix: s => String(s || ''),
+  hostOf: u => new URL(u).hostname,
+ });
+
+ const res = await decorateSpaceList({
+  spaces: [{
+   spaceId: 'sp-1',
+   label: 'Checkout',
+   tabId: 100,
+   pages: [{ label: 'main', tabId: 100 }, { label: 'verify', tabId: 101 }],
+  }],
+ });
+ assert.equal(res.asks.length, 0);
+ const [sp] = res.spaces;
+ assert.equal(sp.targetTabId, 101);
+ assert.equal(sp.targetPageLabel, 'verify');
+ assert.equal(sp.pageTitle, 'Captcha tab');
+ assert.equal(sp.pageHost, 'auth.example');
+ assert.equal(sp.thumbnail, 'data:image/jpeg;base64,AUTH');
+ assert.equal(sp.ask.prompt, 'Solve captcha');
+
+ // Once ask finishes, preview and targetPageLabel fall back cleanly to main (tab 100).
+ activeAsks.clear();
+ const res2 = await decorateSpaceList({
+  spaces: [{
+   spaceId: 'sp-1',
+   label: 'Checkout',
+   tabId: 100,
+   pages: [{ label: 'main', tabId: 100 }, { label: 'verify', tabId: 101 }],
+  }],
+ });
+ assert.equal(res2.spaces[0].targetTabId, 100);
+ assert.equal(res2.spaces[0].targetPageLabel, 'main');
+ assert.equal(res2.spaces[0].pageHost, 'main.example');
+ assert.equal(res2.spaces[0].thumbnail, 'data:image/jpeg;base64,MAIN');
+});

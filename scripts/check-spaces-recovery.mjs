@@ -41,8 +41,11 @@ try {
  const ordinary=await call('tabs',{action:'new',url:`${base}/legacy`,label:'Human retained page'});
  const task=await call('spaces',{action:'open',url:`${base}/agent`,label:'Restore progress'});
  await call('spaces',{action:'report',spaceId:task.spaceId,message:'Checkpoint before update'});
+ const quick=await call('spaces',{action:'open',url:`${base}/quick-finish`,label:'Instant close check'});
+ await call('spaces',{action:'finish',spaceId:quick.spaceId});
+ assert.equal((await call('spaces',{action:'list'})).spaces.some(s=>s.spaceId===quick.spaceId),false,'Default finish must close and remove the space immediately');
  const completed=await call('spaces',{action:'open',url:`${base}/finished`,label:'Completed evidence'});
- await call('spaces',{action:'finish',spaceId:completed.spaceId});
+ await call('spaces',{action:'finish',spaceId:completed.spaceId,keep:'all'});
  const missing=await call('spaces',{action:'open',url:`${base}/missing`,label:'Closed page'});
  const popupUrl=(await call('__spaces_test_popup_url')).url;
  async function debugConnect() {
@@ -118,7 +121,10 @@ try {
  assert.equal((await human({action:'resume',spaceId:task.spaceId})).state,'running');
  await call('spaces',{action:'list'});
  await call('type',{spaceId:task.spaceId,tabId:relinked.tabId,selector:'#input',text:'explicit-resume'});
- assert.deepEqual(await evaluate(panelSession,'chrome.tabGroups.query({})'),[],'Task lifecycle must not create native groups');
+ const groupsAfterResume=await evaluate(panelSession,'chrome.tabGroups.query({})');
+ assert(groupsAfterResume.length>=1,'TaskSpace resume must rebuild its native Tab Group');
+ const relinkedTabState=await evaluate(panelSession,`chrome.tabs.get(${relinked.tabId})`);
+ assert(relinkedTabState.groupId>=0,'Relinked task page must join the rebuilt Tab Group');
  const candidates=await human({action:'candidates',spaceId:missing.spaceId});
  const candidate=candidates.pages.find(t=>t.url===`${base}/legacy`);assert(candidate);
  const linked=await human({action:'relink',spaceId:missing.spaceId,pageLabel:'main',...candidate,userConfirmed:true});
@@ -127,6 +133,6 @@ try {
  assert.equal((await call('spaces',{action:'list'})).spaces.length,0);
  assert.deepEqual(await evaluate(panelSession,"chrome.storage.local.get('beatTaskArchive').then(x=>Object.keys(x.beatTaskArchive.tasks))"),[]);
  const all=await call('__spaces_test_state');assert(all.some(w=>w.tabs.some(t=>t.id===candidate.tabId)));
- console.log(JSON.stringify({passed:true,reloadPreservesTasks:true,restartPreservesRecords:true,restartRequiresAssociation:true,noNativeGroups:true,completedStatePreserved:true,progressPreserved:true,noAutomaticReplay:true,explicitResumeWorks:true,missingPageRelink:true,userPagePreserved:true,cleanupPersistent:true,isolated:true},null,2));
+ console.log(JSON.stringify({passed:true,reloadPreservesTasks:true,restartPreservesRecords:true,restartRequiresAssociation:true,nativeTabGroups:true,defaultFinishInstantClose:true,completedStatePreserved:true,progressPreserved:true,noAutomaticReplay:true,explicitResumeWorks:true,missingPageRelink:true,userPagePreserved:true,cleanupPersistent:true,isolated:true},null,2));
 } catch(e){ console.error(e.message);console.error(stderr.slice(-1500));process.exitCode=1; }
 finally{debug?.close();socket?.close();browser.kill('SIGTERM');fixture.close();bridge.close();await new Promise(r=>setTimeout(r,500));fs.rmSync(tmp,{recursive:true,force:true});}

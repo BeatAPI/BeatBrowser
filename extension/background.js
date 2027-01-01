@@ -65,7 +65,6 @@ const taskSpaces = createSpaces(chrome, cdp, {
   storage: localStore,
   onChange: () => {
     refreshActionBadge();
-    notifyUiChange();
   },
 });
 import { createNetworkReader } from './network.js';
@@ -372,7 +371,7 @@ const emit = (event, extra = {}) => toBridge({ type: 'event', event, ...extra })
 
 const NO_SLOT_CMDS = new Set(['tabs', 'spaces', 'download', 'reload', 'status']);
 const SPACES_SELF_GUARDED = new Set([
-  'resume', 'list', 'open', 'claim', 'status', 'pages', 'events',
+  'resume', 'list', 'open', 'claim', 'status', 'pages', 'events', 'adopt',
   'stop', 'finish', 'finish-if-running', 'interrupt-if-running', 'handoff', 'notifications',
 ]);
 
@@ -2559,27 +2558,26 @@ async function decorateSpaceList(result) {
   if (!Array.isArray(result?.spaces)) return result;
   const coveredAskTabs = new Set();
   const spaces = await Promise.all(result.spaces.map(async (space) => {
-    const tabIds = (space.pages || []).map(p => p.tabId).filter(Number.isInteger);
-    const primaryTabId = tabIds[0] ?? space.tabId;
+    const spacePages = Array.isArray(space.pages) ? space.pages : [];
+    for (const p of spacePages) {
+      if (Number.isInteger(p.tabId) && activeAsks.has(p.tabId)) coveredAskTabs.add(p.tabId);
+    }
+    const askPage = spacePages.find(p => Number.isInteger(p.tabId) && activeAsks.has(p.tabId)) || null;
+    const ask = askPage ? activeAsks.get(askPage.tabId) : null;
+    const targetPage = askPage || spacePages[0] || null;
+    const targetTabId = targetPage?.tabId ?? space.tabId;
+    const targetPageLabel = targetPage?.label || null;
     let pageTitle = '', pageHost = '', favIconUrl = '';
-    if (Number.isInteger(primaryTabId)) {
-      const tab = await chrome.tabs.get(primaryTabId).catch(() => null);
+    if (Number.isInteger(targetTabId)) {
+      const tab = await chrome.tabs.get(targetTabId).catch(() => null);
       if (tab) {
         pageTitle = stripMarkPrefix(tab.title) || '';
         pageHost = hostOf(tab.url || tab.pendingUrl || '') || '';
         favIconUrl = /^https?:/.test(tab.favIconUrl || '') ? tab.favIconUrl : '';
       }
     }
-    let ask = null;
-    for (const id of tabIds) {
-      if (activeAsks.has(id)) {
-        coveredAskTabs.add(id);
-        ask ||= activeAsks.get(id);
-      }
-    }
-    const thumbTabId = tabIds.find(id => tabThumbnails.has(id));
-    const thumbnail = thumbTabId != null ? tabThumbnails.get(thumbTabId)?.dataUrl || null : null;
-    return { ...space, pageTitle, pageHost, favIconUrl, thumbnail, ask };
+    const thumbnail = Number.isInteger(targetTabId) ? (tabThumbnails.get(targetTabId)?.dataUrl || null) : null;
+    return { ...space, targetTabId, targetPageLabel, pageTitle, pageHost, favIconUrl, thumbnail, ask };
   }));
   const asks = [];
   for (const [askTabId, entry] of activeAsks.entries()) {

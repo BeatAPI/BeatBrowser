@@ -312,11 +312,13 @@ async function refreshSpaces() {
     const card=document.createElement('div');card.className='space';card.dataset.state=space.state;card.dataset.spaceId=space.spaceId;
     const presentation=taskPresentation(space, language);
     if (presentation.needsAttention) card.dataset.attention='true';
+    const handoffParams = space.targetPageLabel
+      ? { action: 'handoff', spaceId: space.spaceId, pageLabel: space.targetPageLabel }
+      : { action: 'handoff', spaceId: space.spaceId };
     const jumpSpace = space.pages?.length ? async () => {
       try {
-        await control({ action: 'handoff', spaceId: space.spaceId });
+        await control(handoffParams);
         showMessage(t('You have control'));
-        await refreshSpaces();
       } catch {}
     } : null;
     const meta = document.createElement('div');
@@ -356,9 +358,9 @@ async function refreshSpaces() {
         button.disabled=true;
         if (action === 'cleanup' || action === 'close') { await clean({action,spaceId:space.spaceId});return; }
         try {
-          const reply=await control({action,spaceId:space.spaceId});
+          const params = action === 'handoff' ? handoffParams : { action, spaceId: space.spaceId };
+          const reply=await control(params);
           showMessage(t(action==='resume' ? (reply.state==='running'?'Control returned':'Control unavailable') : action==='handoff' ? 'You have control' : 'Stopped'), action==='resume' && reply.state!=='running');
-          await refreshSpaces();
         } catch {} finally { button.disabled=false; }
       };
       actions.append(button);
