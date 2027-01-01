@@ -743,6 +743,67 @@ test('unknown pre-existing tabs are gated while archive is partial and released 
   await assert.rejects(h.spaces.guard(spaceA.data.tabId, 'owner-b'), /another session|recovered/i);
 });
 
+test('partial restart gates destructive finish/stop/close-page on pre-restart spaces and protects archived user handoff from unverified finished', async () => {
+  const h = createIntegratedHarness({ failLocal: false });
+
+  // Open space A, then perform a real human handoff while session.set AND session.remove fail,
+  // leaving a stale pre-restart running record in session while disk holds user/handoff + handedToUser.
+  const spaceA = await h.send('spaces', { action: 'open', url: 'https://example.test/handed-off-main', label: 'Handed off' }, 'owner-a');
+  assert.equal(spaceA.ok, true);
+  h.mock.control.failSessionSet = true;
+  h.mock.control.failSessionRemove = true;
+  await h.spaces.humanCommand({ action: 'handoff', spaceId: spaceA.data.spaceId });
+  assert.equal(h.mock.local.beatTaskArchive.tasks[spaceA.data.spaceId].state, 'user');
+  assert.equal(h.mock.local.beatTaskArchive.tasks[spaceA.data.spaceId].pages[0].handedToUser, true);
+  assert.equal(h.mock.session.beatTaskSpaces[spaceA.data.spaceId].state, 'running');
+
+  // Restart while local is unreadable (partial=true) and session writes work again.
+  h.mock.control.failSessionSet = false;
+  h.mock.control.failSessionRemove = false;
+  h.mock.control.failLocalGet = true;
+  h.mock.control.failLocalSet = true;
+  h.restartWorker({ clearSession: false });
+
+  // Destructive lifecycle actions on the pre-restart space must be blocked while partial=true,
+  // leaving the handed-off tab open and intact.
+  for (const params of [
+    { action: 'finish', spaceId: spaceA.data.spaceId, keep: [] },
+    { action: 'finish-if-running', spaceId: spaceA.data.spaceId },
+    { action: 'stop', spaceId: spaceA.data.spaceId },
+    { action: 'close-page', spaceId: spaceA.data.spaceId, pageLabel: 'main' },
+  ]) {
+    const res = await h.send('spaces', params, 'owner-a');
+    assert.equal(res.ok, false, `Expected ${params.action} to be gated while partial`);
+    assert.equal(res.data.code, 'SPACE_STOPPED');
+  }
+  assert.ok(h.tabs.has(spaceA.data.tabId), 'Handed-off tab must stay open');
+
+  // Newly opened space B in the current boot is unaffected and can finish normally.
+  const spaceB = await h.send('spaces', { action: 'open', url: 'https://example.test/fresh-b', label: 'Fresh B' }, 'owner-b');
+  assert.equal(spaceB.ok, true);
+  const finishedB = await h.send('spaces', { action: 'finish', spaceId: spaceB.data.spaceId, keep: [] }, 'owner-b');
+  assert.equal(finishedB.ok, true);
+  assert.equal(finishedB.data.state, 'finished');
+
+  // Even if a partial session already contained an unverified finished snapshot for A (higher sequence, no resume),
+  // disk recovery must preserve the archived user/handoff state and handedToUser flag.
+  h.mock.session.beatTaskSpaces[spaceA.data.spaceId].state = 'finished';
+  h.mock.session.beatTaskSpaces[spaceA.data.spaceId].sequence += 10;
+  h.mock.session.beatTaskSpaces[spaceA.data.spaceId].pages[0].handedToUser = false;
+  h.restartWorker({ clearSession: false });
+
+  h.mock.control.failLocalGet = false;
+  h.mock.control.failLocalSet = false;
+  h.advance(2_000);
+
+  const reconciledA = await h.spaces.command({ action: 'status', spaceId: spaceA.data.spaceId }, 'owner-a');
+  assert.equal(reconciledA.state, 'user');
+  assert.equal(reconciledA.pauseReason, 'handoff');
+  assert.equal(reconciledA.pages[0].handedToUser, true);
+  assert.equal(h.mock.local.beatTaskArchive.tasks[spaceA.data.spaceId].state, 'user');
+  assert.equal(h.mock.local.beatTaskArchive.tasks[spaceA.data.spaceId].pages[0].handedToUser, true);
+});
+
 test('stale session snapshot after session write failure never overrides a newer user-paused state across restart', async () => {
   const h = createIntegratedHarness({ failLocal: false });
 

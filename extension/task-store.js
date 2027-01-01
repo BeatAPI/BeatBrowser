@@ -126,12 +126,18 @@ export function createTaskStore(chrome, {now=Date.now, timeoutMs=DEFAULT_STORE_T
 
   const resumedAfter = (task, seq) => Array.isArray(task?.events)
     && task.events.some(e => e.type === 'resumed' && (Number(e.sequence) || 0) > seq);
+  const hasUserHandoff = task => task?.state === 'user' || task?.pauseReason === 'handoff'
+    || (task?.pages || []).some(p => p.handedToUser);
+  const unresumedOverride = (protectedTask, candidate) =>
+    !resumedAfter(candidate, Number(protectedTask.sequence) || 0)
+    && ((protectedTask.state !== 'running' && candidate.state === 'running')
+      || (hasUserHandoff(protectedTask) && !hasUserHandoff(candidate) && candidate.state === 'finished'));
 
   function isNewerTask(a, b) {
     if (!a) return false;
     if (!b) return true;
-    if (a.state !== 'running' && b.state === 'running' && !resumedAfter(b, Number(a.sequence) || 0)) return true;
-    if (b.state !== 'running' && a.state === 'running' && !resumedAfter(a, Number(b.sequence) || 0)) return false;
+    if (unresumedOverride(a, b)) return true;
+    if (unresumedOverride(b, a)) return false;
     const seqA = Number(a.sequence) || 0;
     const seqB = Number(b.sequence) || 0;
     if (seqA !== seqB) return seqA > seqB;
