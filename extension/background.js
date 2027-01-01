@@ -11,6 +11,7 @@ import { createSpaces } from './spaces.js';
 import { createWorkspacePages } from './workspace-pages.js';
 import { createContentTransport } from './content-transport.js';
 import { createWriteEvidence, writesText } from './write-evidence.js';
+import { taskPresentation } from './workspace-state.js';
 const localStore = createResilientStorage(chrome, {
   onStateChange: (storage) => {
     void emit('storage_health', { storage }).catch(() => {});
@@ -19,8 +20,54 @@ const localStore = createResilientStorage(chrome, {
 const writeEvidence = createWriteEvidence(chrome);
 const networkReader = createNetworkReader(chrome, cdp, waitForReady);
 const readBudget = createReadBudget();
-chrome.tabs.onRemoved.addListener(id => readBudget.forget(id));
-const taskSpaces = createSpaces(chrome, cdp, { releaseCapture: id => networkReader.release(id), storage: localStore });
+const THUMB_CAP = 16;
+const tabThumbnails = new Map();
+const activeAsks = new Map();
+
+function rememberThumbnail(tabId, dataUrl) {
+  if (!Number.isInteger(tabId) || typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image/')) return;
+  tabThumbnails.delete(tabId);
+  tabThumbnails.set(tabId, { dataUrl, at: Date.now() });
+  while (tabThumbnails.size > THUMB_CAP) {
+    const oldest = tabThumbnails.keys().next().value;
+    if (oldest === undefined) break;
+    tabThumbnails.delete(oldest);
+  }
+}
+
+function captureSpaceThumbnail(tabId) {
+  // Never re-attach CDP to a paused Space; only capture when background CDP is already held.
+  if (!Number.isInteger(tabId) || !cdp.isAttached(tabId) || !cdp.backgroundHeld(tabId)) return;
+  void cdp.screenshot(tabId, { full: false, scale: 0.35, quality: 55, timeoutMs: 1200 })
+    .then((shot) => {
+      if (shot?.dataUrl) {
+        rememberThumbnail(tabId, shot.dataUrl);
+        notifyUiChange();
+      }
+    })
+    .catch(() => {});
+}
+
+function notifyUiChange() {
+  void chrome.runtime.sendMessage({ __hcUi: 'spacesChanged' }).catch(() => {});
+}
+
+chrome.tabs.onRemoved.addListener(id => {
+  readBudget.forget(id);
+  tabThumbnails.delete(id);
+  if (activeAsks.delete(id)) {
+    refreshActionBadge();
+    notifyUiChange();
+  }
+});
+const taskSpaces = createSpaces(chrome, cdp, {
+  releaseCapture: id => networkReader.release(id),
+  storage: localStore,
+  onChange: () => {
+    refreshActionBadge();
+    notifyUiChange();
+  },
+});
 import { createNetworkReader } from './network.js';
 import { createReadBudget } from './read-budget.js';
 const workspacePages = createWorkspacePages(chrome, taskSpaces, { storage: localStore });
@@ -136,7 +183,6 @@ function noteBridgeVersion(v) {
   if (!v) return;
   const mine = chrome.runtime.getManifest().version;
   bridgeMismatch = v === mine ? '' : v;
-  void uiText('Update required').then(label => chrome.action.setTitle({title:bridgeMismatch ? `BeatBrowser · ${label}` : 'BeatBrowser'}));
   setBadge(true);
 }
 
@@ -261,6 +307,49 @@ let bridgeMismatch = '';
 
 let bridgeWasOnline = false;
 let connectionGeneration = 0;
+
+function countNeedsAttention() {
+  const snapshot = taskSpaces.peek?.() || {};
+  const spaceTabIds = new Set();
+  let count = 0;
+  for (const s of Object.values(snapshot)) {
+    const tabIds = (s.pages || []).map(p => p.tabId);
+    for (const id of tabIds) spaceTabIds.add(id);
+    const hasAsk = tabIds.some(id => activeAsks.has(id));
+    if (hasAsk || taskPresentation(s).needsAttention) count += 1;
+  }
+  for (const tabId of activeAsks.keys()) {
+    if (!spaceTabIds.has(tabId)) count += 1;
+  }
+  return count;
+}
+
+function refreshActionBadge() {
+  if (!chrome.action?.setBadgeText) return;
+  if (!bridgeWasOnline) {
+    chrome.action.setBadgeText({ text: '·' });
+    chrome.action.setBadgeBackgroundColor({ color: '#94a3b8' });
+    chrome.action.setTitle?.({ title: 'BeatBrowser' });
+    return;
+  }
+  if (bridgeMismatch) {
+    chrome.action.setBadgeText({ text: '!' });
+    chrome.action.setBadgeBackgroundColor({ color: '#f59e0b' });
+    void uiText('Update required').then(label => chrome.action.setTitle?.({ title: `BeatBrowser · ${label}` }));
+    return;
+  }
+  const attention = countNeedsAttention();
+  if (attention > 0) {
+    chrome.action.setBadgeText({ text: String(attention) });
+    chrome.action.setBadgeBackgroundColor({ color: '#f97316' });
+    void uiText('Needs You').then(label => chrome.action.setTitle?.({ title: `BeatBrowser · ${attention} ${label}` }));
+    return;
+  }
+  chrome.action.setBadgeText({ text: '' });
+  chrome.action.setBadgeBackgroundColor({ color: '#22c55e' });
+  chrome.action.setTitle?.({ title: 'BeatBrowser' });
+}
+
 function setBadge(on) {
   if (on !== bridgeWasOnline) {
     bridgeWasOnline = on;
@@ -272,13 +361,7 @@ function setBadge(on) {
       }
     }).catch(() => {});
   }
-  if (on && bridgeMismatch) {
-    chrome.action.setBadgeText({ text: '!' });
-    chrome.action.setBadgeBackgroundColor({ color: '#f59e0b' });
-    return;
-  }
-  chrome.action.setBadgeText({ text: on ? '' : '·' });
-  chrome.action.setBadgeBackgroundColor({ color: on ? '#22c55e' : '#94a3b8' });
+  refreshActionBadge();
 }
 
 const reply = (id, ok, payload, k) => {
@@ -320,15 +403,17 @@ async function onMessage(msg) {
 
     
     
-    const ctx = { sid: msg.sid, live: msg.live, adopted: false };
-    const tabId = NO_SLOT_CMDS.has(msg.cmd) ? msg.tabId : await resolveTab(msg.tabId, msg.sid, ctx);
-    
-    
+    const ctx = { sid: msg.sid, live: msg.live, caller: msg.label || msg.client, adopted: false };
     // Lifecycle and read-only spaces actions validate ownership and state inside taskSpaces.command.
     const skipGuard = msg.cmd === 'spaces' && SPACES_SELF_GUARDED.has(msg.params?.action);
-    if (tabId && !skipGuard) await taskSpaces.guard(tabId, msg.sid, {
-      mayFocus: msg.params?.focus === true || (msg.cmd === 'ask' && msg.params?.focus !== false),
-    });
+    const mayFocus = msg.params?.focus === true || (msg.cmd === 'ask' && msg.params?.focus !== false);
+    if (msg.params?.spaceId && !skipGuard) {
+      await taskSpaces.guard(msg.tabId, msg.sid, { mayFocus, spaceId: msg.params.spaceId });
+    }
+    const tabId = NO_SLOT_CMDS.has(msg.cmd) ? msg.tabId : await resolveTab(msg.tabId, msg.sid, ctx);
+    if (tabId && !skipGuard && !msg.params?.spaceId) {
+      await taskSpaces.guard(tabId, msg.sid, { mayFocus });
+    }
     const dataAndTip = await readBudget.run(tabId, msg.sid, msg.cmd, msg.params || {}, async () => {
       await noteSession(msg.sid, msg.label || msg.client, msg.live);
       if (tabId && msg.sid && !NO_SLOT_CMDS.has(msg.cmd)) await registerTab(msg.sid, tabId);
@@ -1692,7 +1777,13 @@ chrome.tabs.onUpdated.addListener((tabId, info) => {
 });
 
 const HANDLERS = {
-  async spaces(p, tabId, ctx) { return taskSpaces.command(p, ctx?.sid, tabId); },
+  async spaces(p, tabId, ctx) {
+    const res = await taskSpaces.command(p, ctx?.sid, tabId, ctx);
+    if (p?.action === 'open' && res?.state === 'running' && res?.tabId && typeof captureSpaceThumbnail === 'function') {
+      captureSpaceThumbnail(res.tabId);
+    }
+    return res;
+  },
   async fast_open(p, tabId) { return fastOpen(p, tabId); },
   async fast_snapshot(p, tabId) { return fastObserve(p, tabId, 'fast_snapshot'); },
   async fast_act(p, tabId) { return fastPerform(p, tabId); },
@@ -1718,6 +1809,7 @@ const HANDLERS = {
     
     await waitForReady(id, { expectNav: true });
     await markNavigated(id, ctx?.sid);
+    if (typeof captureSpaceThumbnail === 'function') captureSpaceThumbnail(id);
     return snapshotAll(id);
   },
 
@@ -2163,7 +2255,12 @@ const HANDLERS = {
     
     const veiled = await veilMarks(id, true);
     try {
-      return await cdp.screenshot(id, { full: !!p.full });
+      const shot = await cdp.screenshot(id, { full: !!p.full });
+      if (shot?.dataUrl && typeof rememberThumbnail === 'function') {
+        rememberThumbnail(id, shot.dataUrl);
+        if (typeof notifyUiChange === 'function') notifyUiChange();
+      }
+      return shot;
     } catch (e) {
       if (e.code !== 'NEEDS_L2' && e.code !== 'L2_BUSY') throw e;
       
@@ -2274,7 +2371,7 @@ const HANDLERS = {
   //
   
   
-  async ask(p, tabId) {
+  async ask(p, tabId, ctx) {
     
     
     if (p.disabled) {
@@ -2283,66 +2380,83 @@ const HANDLERS = {
 
     const id = await resolveTab(tabId);
     const timeout = Math.min(Math.max(Number(p.timeout) || 300000, 5000), 600000);
-
-    
-    
-    let selectors = [];
-    if (Array.isArray(p.targets) && p.targets.length) {
-      try {
-        ({ selectors } = await toContent(id, { __hc: 'markTargets', targets: p.targets }));
-      } catch {  }
+    const callerLabel = ctx?.caller && ctx.caller !== 'unknown'
+      ? String(ctx.caller).slice(0, 32)
+      : (typeof identityOf === 'function' ? identityOf(ctx?.sid).label : 'Agent');
+    const botName = !callerLabel || callerLabel === 'AI agent' ? 'Agent' : callerLabel;
+    if (typeof activeAsks !== 'undefined') {
+      activeAsks.set(id, {
+        tabId: id,
+        prompt: String(p.prompt || '').slice(0, 200),
+        title: String(p.title || '').slice(0, 80),
+        botName,
+        spaceId: p.spaceId || null,
+        startedAt: Date.now(),
+      });
+      if (typeof refreshActionBadge === 'function') refreshActionBadge();
+      if (typeof notifyUiChange === 'function') notifyUiChange();
     }
 
-    if (p.focus !== false) {
-      const tab = await chrome.tabs.get(id);
-      await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
-      await chrome.tabs.update(id, { active: true });
+    try {
+      let selectors = [];
+      if (Array.isArray(p.targets) && p.targets.length) {
+        try {
+          ({ selectors } = await toContent(id, { __hc: 'markTargets', targets: p.targets }));
+        } catch {  }
+      }
+
+      if (p.focus !== false) {
+        const tab = await chrome.tabs.get(id);
+        await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
+        await chrome.tabs.update(id, { active: true });
+      }
+
+      await chrome.scripting.executeScript({ target: { tabId: id }, files: ['ui-language.js', 'mark.js'] });
+      if (selectors.length) {
+        await chrome.tabs.sendMessage(id, { __hcAsk: 'flash', selectors }).catch(() => {});
+      }
+
+      chrome.notifications?.create(`hc-ask-${Date.now()}`, {
+        type: 'basic',
+        iconUrl: 'icons/icon128.png',
+        title: p.title || await uiText('Your turn'),
+        message: String(p.prompt || '').slice(0, 180),
+        priority: 2,
+      }, () => void chrome.runtime.lastError);
+
+      const started = Date.now();
+      await chrome.tabs.sendMessage(id, {
+        __hcAsk: 'show', title: p.title, prompt: p.prompt, timeout, wantNote: p.wantNote !== false,
+      });
+      const panel = pollPanel(id, timeout);
+
+      const auto = p.until ? watchUntil(id, p.until, timeout) : null;
+      const res = await (auto ? Promise.race([panel, auto.promise]) : panel);
+      auto?.stop();
+      if (res.outcome === 'completed') {
+        await chrome.tabs.sendMessage(id, { __hcAsk: 'abort' }).catch(() => {});
+      }
+      await toContent(id, { __hc: 'unmarkTargets' }).catch(() => {});
+
+      const waited = Math.round((Date.now() - started) / 1000);
+      const snap = await snapshotAll(id).catch(() => ({ text: '' }));
+      const head = {
+        continued: `✅ The user said it is done (waited ${waited}s)`,
+        completed: `✅ Judged complete automatically (waited ${waited}s, your until condition hit)`,
+        cancelled: `🛑 The user pressed cancel (waited ${waited}s). This is an explicit "do not do this": stop the current task and do not retry another way.`,
+        timed_out: `⏰ Nobody responded within ${Math.round(timeout / 1000)}s. The user may be away from the computer.`,
+      }[res.outcome] || res.outcome;
+
+      return {
+        outcome: res.outcome,
+        text: `${head}${res.note ? `\nUser note: ${res.note}` : ''}\n\n${snap.text}`,
+      };
+    } finally {
+      if (typeof activeAsks !== 'undefined' && activeAsks.delete(id)) {
+        if (typeof refreshActionBadge === 'function') refreshActionBadge();
+        if (typeof notifyUiChange === 'function') notifyUiChange();
+      }
     }
-
-    
-    await chrome.scripting.executeScript({ target: { tabId: id }, files: ['ui-language.js', 'mark.js'] });
-    if (selectors.length) {
-      await chrome.tabs.sendMessage(id, { __hcAsk: 'flash', selectors }).catch(() => {});
-    }
-
-    
-    chrome.notifications?.create(`hc-ask-${Date.now()}`, {
-      type: 'basic',
-      iconUrl: 'icons/icon128.png',
-      title: p.title || await uiText('Your turn'),
-      message: String(p.prompt || '').slice(0, 180),
-      priority: 2,
-    }, () => void chrome.runtime.lastError);
-
-    const started = Date.now();
-    await chrome.tabs.sendMessage(id, {
-      __hcAsk: 'show', title: p.title, prompt: p.prompt, timeout, wantNote: p.wantNote !== false,
-    });
-    const panel = pollPanel(id, timeout);
-
-    
-    
-    const auto = p.until ? watchUntil(id, p.until, timeout) : null;
-    const res = await (auto ? Promise.race([panel, auto.promise]) : panel);
-    auto?.stop();
-    if (res.outcome === 'completed') {
-      await chrome.tabs.sendMessage(id, { __hcAsk: 'abort' }).catch(() => {});
-    }
-    await toContent(id, { __hc: 'unmarkTargets' }).catch(() => {});
-
-    const waited = Math.round((Date.now() - started) / 1000);
-    const snap = await snapshotAll(id).catch(() => ({ text: '' }));
-    const head = {
-      continued: `✅ The user said it is done (waited ${waited}s)`,
-      completed: `✅ Judged complete automatically (waited ${waited}s, your until condition hit)`,
-      cancelled: `🛑 The user pressed cancel (waited ${waited}s). This is an explicit "do not do this": stop the current task and do not retry another way.`,
-      timed_out: `⏰ Nobody responded within ${Math.round(timeout / 1000)}s. The user may be away from the computer.`,
-    }[res.outcome] || res.outcome;
-
-    return {
-      outcome: res.outcome,
-      text: `${head}${res.note ? `\nUser note: ${res.note}` : ''}\n\n${snap.text}`,
-    };
   },
 
   
@@ -2434,8 +2548,55 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
 //
 
 chrome.tabs.onUpdated.addListener((tabId, info) => {
+  if (info.url) {
+    tabThumbnails.delete(tabId);
+    notifyUiChange();
+  }
   if (info.status === 'complete') void syncMark(tabId);
 });
+
+async function decorateSpaceList(result) {
+  if (!Array.isArray(result?.spaces)) return result;
+  const coveredAskTabs = new Set();
+  const spaces = await Promise.all(result.spaces.map(async (space) => {
+    const tabIds = (space.pages || []).map(p => p.tabId).filter(Number.isInteger);
+    const primaryTabId = tabIds[0] ?? space.tabId;
+    let pageTitle = '', pageHost = '', favIconUrl = '';
+    if (Number.isInteger(primaryTabId)) {
+      const tab = await chrome.tabs.get(primaryTabId).catch(() => null);
+      if (tab) {
+        pageTitle = stripMarkPrefix(tab.title) || '';
+        pageHost = hostOf(tab.url || tab.pendingUrl || '') || '';
+        favIconUrl = /^https?:/.test(tab.favIconUrl || '') ? tab.favIconUrl : '';
+      }
+    }
+    let ask = null;
+    for (const id of tabIds) {
+      if (activeAsks.has(id)) {
+        coveredAskTabs.add(id);
+        ask ||= activeAsks.get(id);
+      }
+    }
+    const thumbTabId = tabIds.find(id => tabThumbnails.has(id));
+    const thumbnail = thumbTabId != null ? tabThumbnails.get(thumbTabId)?.dataUrl || null : null;
+    return { ...space, pageTitle, pageHost, favIconUrl, thumbnail, ask };
+  }));
+  const asks = [];
+  for (const [askTabId, entry] of activeAsks.entries()) {
+    if (coveredAskTabs.has(askTabId)) continue;
+    const tab = await chrome.tabs.get(askTabId).catch(() => null);
+    if (!tab) continue;
+    asks.push({
+      ...entry,
+      windowId: tab.windowId,
+      pageTitle: stripMarkPrefix(tab.title) || '',
+      pageHost: hostOf(tab.url || tab.pendingUrl || '') || '',
+      favIconUrl: /^https?:/.test(tab.favIconUrl || '') ? tab.favIconUrl : '',
+      thumbnail: tabThumbnails.get(askTabId)?.dataUrl || null,
+    });
+  }
+  return { ...result, spaces, asks };
+}
 
 chrome.runtime.onMessage.addListener((m, _s, sendResponse) => {
   if (m?.__hcPopup === 'fastSettings') {
@@ -2450,7 +2611,21 @@ chrome.runtime.onMessage.addListener((m, _s, sendResponse) => {
       sendResponse({error:'TaskSpace controls are available only in the extension workspace.'});
       return false;
     }
-    (m.__hcPopup === 'spaces' ? taskSpaces.humanCommand(m.params || {}) : workspacePages.command(m.params || {})).then(sendResponse).catch(error => sendResponse({error:error.message}));
+    const handle = async () => {
+      if (m.__hcPopup === 'workspacePages') return workspacePages.command(m.params || {});
+      const params = m.params || {};
+      if (params.action === 'jump-tab') {
+        const targetId = params.tabId;
+        if (!Number.isInteger(targetId) || !activeAsks.has(targetId)) throw new Error('Active request no longer exists.');
+        const tab = await chrome.tabs.get(targetId);
+        await chrome.tabs.update(tab.id, { active: true });
+        await chrome.windows.update(tab.windowId, { state: 'normal', focused: true });
+        return { jumped: true, tabId: tab.id };
+      }
+      const res = await taskSpaces.humanCommand(params);
+      return params.action === 'list' ? decorateSpaceList(res) : res;
+    };
+    handle().then(sendResponse).catch(error => sendResponse({error:error.message}));
     return true;
   }
   

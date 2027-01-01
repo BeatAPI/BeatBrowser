@@ -126,8 +126,15 @@ test('progress requiring confirmation pauses commands until the human resumes',a
  await h.spaces.humanCommand({action:'resume',spaceId:'space-one'});
  await h.spaces.guard(8,'a');
 });
-test('finish releases rendering but preserves evidence tabs; stop cannot resume',async()=>{
- const h=setup();await open(h);await h.spaces.command({action:'finish',spaceId:'space-one'},'a');assert(h.tabs.has(8));assert.equal(h.held.size,0);
+test('default finish closes non-protected agent tabs immediately while explicit keep preserves evidence; stop cannot resume',async()=>{
+ const h=setup();await open(h);
+ const done=await h.spaces.command({action:'finish',spaceId:'space-one'},'a');
+ assert.equal(done.state,'finished');assert.equal(done.autoCloseAt,null);assert.deepEqual(done.receipt.closed,['main']);
+ assert.equal(h.tabs.has(8),false);assert.equal(h.held.size,0);
+ assert.deepEqual((await h.spaces.humanCommand({action:'list'})).spaces,[]);
+ const k=setup();await open(k);
+ const kept=await k.spaces.command({action:'finish',spaceId:'space-one',keep:'all'},'a');
+ assert.equal(kept.state,'finished');assert(k.tabs.has(8));assert.equal(k.held.size,0);
  const j=setup();await open(j);await j.spaces.command({action:'stop',spaceId:'space-one'},'a');
  await j.spaces.humanCommand({action:'handoff',spaceId:'space-one'});
  await assert.rejects(j.spaces.command({action:'resume',spaceId:'space-one',userConfirmed:true},'a'),/cannot resume/);
@@ -210,7 +217,7 @@ test('unknown focus state remains a conservative pause',async()=>{
 
 
 test('human cleanup closes ended agent pages and removes stale cards',async()=>{
- const h=setup();await open(h);await h.spaces.command({action:'finish',spaceId:'space-one'},'a');
+ const h=setup();await open(h);await h.spaces.command({action:'finish',spaceId:'space-one',keep:'all'},'a');
  assert.deepEqual(await h.spaces.humanCommand({action:'cleanup',spaceId:'space-one'}),{removed:1,closed:1,kept:0,failed:0});
  assert.equal(h.tabs.has(8),false);assert.deepEqual(await h.spaces.humanCommand({action:'list'}),{spaces:[]});
  assert.deepEqual(await h.spaces.humanCommand({action:'cleanup',spaceId:'space-one'}),{removed:0,closed:0,kept:0,failed:0});
@@ -254,7 +261,7 @@ test('agent commands cannot invoke cross-session human cleanup',async()=>{
  assert(h.tabs.has(8));
 });
 test('cleanup does not discard a record when tab lookup fails unexpectedly',async()=>{
- const h=setup();await open(h);await h.spaces.command({action:'finish',spaceId:'space-one'},'a');
+ const h=setup();await open(h);await h.spaces.command({action:'finish',spaceId:'space-one',keep:'all'},'a');
  h.chrome.tabs.get=async()=>{throw Error('Service disconnected')};
  assert.equal((await h.spaces.humanCommand({action:'cleanup-ended'})).failed,1);
  assert(h.tabs.has(8));assert.equal((await h.spaces.humanCommand({action:'list'})).spaces.length,1);
@@ -266,7 +273,7 @@ test('reload restores progress paused, keeps completed state and requires explic
  assert.equal(s.state,'recovered');assert.equal(s.progress,'Step 2 ready');assert.equal(s.pages[0].tabId,8);assert.equal(h.held.size,0);
  await assert.rejects(restored.guard(8,'a'),/recovered/);
  await restored.humanCommand({action:'resume',spaceId:s.spaceId});await restored.guard(8,'a');
- await restored.command({action:'finish',spaceId:s.spaceId},'a');
+ await restored.command({action:'finish',spaceId:s.spaceId,keep:'all'},'a');
  const again=h.reload();assert.equal((await again.humanCommand({action:'list'})).spaces[0].state,'finished');
 });
 test('browser restart keeps records unlinked instead of trusting reused tab IDs and URLs',async()=>{
@@ -312,13 +319,27 @@ test('persistent records contain URL fingerprints rather than raw URLs',async()=
  const saved=JSON.stringify(h.local());assert(!saved.includes('sensitive-test'));assert(!saved.includes('https://'));assert(saved.includes('fingerprint'));
 });
 
-test('tasks open, add, restore and clean up without creating any tab group',async()=>{
- const h=setup();h.chrome.tabs.group=async()=>{throw Error('must not group');};await open(h);
- await h.spaces.command({action:'new-page',spaceId:'space-one',pageLabel:'second',url:'https://example.test/second'},'a');
+test('tasks isolate pages in native tab groups, ungroup before closing, and degrade gracefully if grouping fails',async()=>{
+ const h=setup();
+ const opened=await h.spaces.command({action:'open',url:'https://example.test',label:'Pricing check'},'codex:p1',null,{caller:'Codex'});
+ assert.equal(opened.botName,'Codex');
+ assert.equal(typeof opened.groupId,'number');
+ assert.equal(h.groups.get(opened.groupId).title,'[Codex · Pricing check]');
+ await h.spaces.command({action:'new-page',spaceId:'space-one',pageLabel:'second',url:'https://example.test/second'},'codex:p1');
+ assert.equal(h.tabs.get(9).groupId,opened.groupId);
  const restored=h.reload(),s=(await restored.humanCommand({action:'list'})).spaces[0];
- assert.equal(s.pages.length,2);assert.equal(h.groups.size,0);
+ assert.equal(s.pages.length,2);
  await restored.humanCommand({action:'cleanup-all',userConfirmed:true});
- assert.equal(h.groups.size,0);assert.equal(h.tabs.size,0);
+ assert.equal(h.tabs.size,0);
+ assert.deepEqual(h.calls.filter(c=>c[0]==='ungroup').map(c=>c[1]).sort((a,b)=>a-b),[8,9]);
+
+ // Transient chrome.tabs.group failures never block space creation or cleanup.
+ const f=setup();f.chrome.tabs.group=async()=>{throw Error('Tabs cannot be edited right now');};
+ await open(f);
+ await f.spaces.command({action:'new-page',spaceId:'space-one',pageLabel:'second',url:'https://example.test/second'},'a');
+ assert.equal(f.groups.size,0);
+ await f.spaces.humanCommand({action:'cleanup-all',userConfirmed:true});
+ assert.equal(f.tabs.size,0);
 });
 test('same-URL pages remain distinct through their Chrome target identities',async()=>{
  const h=setup();await open(h);
@@ -355,10 +376,10 @@ const sweep = async (h, spaces = h.spaces, name = 'beat-space-leases') => {
  h.listeners.alarm({name});
  return (await spaces.humanCommand({action:'list'})).spaces;
 };
-test('finished and stopped tasks close at ten minutes, never earlier',async()=>{
- for (const action of ['finish','stop']) {
+test('explicitly kept finished and stopped tasks close at ten minutes, never earlier',async()=>{
+ for (const [action,params] of [['finish',{keep:'all'}],['stop',{}]]) {
   const h=setup();await open(h);
-  const ended=await h.spaces.command({action,spaceId:'space-one'},'a');
+  const ended=await h.spaces.command({action,...params,spaceId:'space-one'},'a');
   assert.equal(ended.autoCloseAt,1000+TEN_MINUTES);
   assert(h.calls.some(c=>c[0]==='alarm' && c[1]==='beat-space-cleanup:space-one' && c[2].when===ended.autoCloseAt));
   h.advance(TEN_MINUTES-1);assert.equal((await sweep(h)).length,1);assert(h.tabs.has(8));
@@ -368,9 +389,9 @@ test('finished and stopped tasks close at ten minutes, never earlier',async()=>{
 });
 test('repeat finish and unrelated updates do not extend the cleanup deadline',async()=>{
  const h=setup();await open(h);
- await h.spaces.command({action:'finish',spaceId:'space-one'},'a');
+ await h.spaces.command({action:'finish',spaceId:'space-one',keep:'all'},'a');
  h.advance(TEN_MINUTES-1);
- await h.spaces.command({action:'finish',spaceId:'space-one'},'a');
+ await h.spaces.command({action:'finish',spaceId:'space-one',keep:'all'},'a');
  await h.spaces.humanCommand({action:'notifications',spaceId:'space-one',notifications:true});
  h.advance(1);assert.deepEqual(await sweep(h),[]);
 });
@@ -382,7 +403,7 @@ test('automatic cleanup preserves adopted, handed-over, moved and unrelated page
  await h.spaces.command({action:'adopt',spaceId:'space-one',pageLabel:'user',tabId:90,userConfirmed:true},'a');
  h.tabs.set(91,{id:91,windowId:4,url:'https://example.test/unmanaged'});
  await h.spaces.command({action:'new-page',spaceId:'space-one',pageLabel:'close-me',url:'https://example.test/close'},'a');
- await h.spaces.command({action:'finish',spaceId:'space-one'},'a');
+ await h.spaces.command({action:'finish',spaceId:'space-one',keep:'all'},'a');
  await h.spaces.humanCommand({action:'handoff',spaceId:'space-one',pageLabel:'main'});
  h.advance(TEN_MINUTES);assert.deepEqual(await sweep(h),[]);
  assert.deepEqual([...h.tabs.keys()],[8,9,90,91]);
@@ -406,7 +427,7 @@ test('reload preserves the end deadline and startup clears overdue tasks',async(
  const again=h.reload();assert.deepEqual(await again.humanCommand({action:'list'}),{spaces:[]});assert(!h.tabs.has(8));
 });
 test('full browser restart does not auto-close tabs with unproven identities',async()=>{
- const h=setup();await open(h);await h.spaces.command({action:'finish',spaceId:'space-one'},'a');
+ const h=setup();await open(h);await h.spaces.command({action:'finish',spaceId:'space-one',keep:'all'},'a');
  h.advance(TEN_MINUTES);
  assert.deepEqual(await h.restart().humanCommand({action:'list'}),{spaces:[]});assert(h.tabs.has(8));
 });
@@ -418,7 +439,7 @@ test('automatic cleanup retries failed closures without restarting the grace per
  h.chrome.tabs.remove=remove;h.advance(60000);assert.deepEqual(await sweep(h),[]);assert(!h.tabs.has(8));
 });
 test('legacy ended tasks receive ten minutes from upgrade instead of immediate closure',async()=>{
- const h=setup();await open(h);await h.spaces.command({action:'finish',spaceId:'space-one'},'a');
+ const h=setup();await open(h);await h.spaces.command({action:'finish',spaceId:'space-one',keep:'all'},'a');
  const archive=h.local().beatTaskArchive;delete archive.tasks['space-one'].endedAt;
  await h.chrome.storage.local.set({beatTaskArchive:archive});h.advance(TEN_MINUTES*2);
  const restored=h.reload();const [s]=(await restored.humanCommand({action:'list'})).spaces;
@@ -453,14 +474,21 @@ test('selective finish preserves a handed-over agent page',async()=>{
   assert(h.tabs.has(8));
 });
 test('owner exit distinguishes completion, lost connections and human review', async()=>{
-  for(const [completed,review,expected] of [[true,false,'finished'],[false,false,'interrupted'],[true,true,'user']]){
+  for(const [completed,review,expected] of [[true,false,'closed'],[false,false,'interrupted'],[true,true,'user']]){
     const h=setup(); const task=await open(h);
     if(review) await h.spaces.command({action:'report',spaceId:task.spaceId,needsConfirmation:true},'a');
     await h.spaces.ownerEnded('other',true,[task.spaceId]);
     await h.spaces.ownerEnded('a',completed,[task.spaceId]);
-    const result=await h.spaces.command({action:'status', spaceId:task.spaceId},'a');
-    assert.equal(result.state,expected);
-    assert.equal(Boolean(result.autoCloseAt),expected==='finished');
+    if (expected === 'closed') {
+      assert.equal(h.tabs.has(8), false);
+      assert.deepEqual((await h.spaces.humanCommand({action:'list'})).spaces, []);
+      await assert.rejects(h.spaces.command({action:'status', spaceId:task.spaceId},'a'), /Unknown TaskSpace/);
+    } else {
+      const result=await h.spaces.command({action:'status', spaceId:task.spaceId},'a');
+      assert.equal(result.state,expected);
+      assert.equal(result.autoCloseAt,null);
+      assert.equal(h.tabs.has(8), true);
+    }
     assert.equal(h.held.size,0);
   }
 });
@@ -564,7 +592,7 @@ test('stale interrupted and expired tasks auto-cleanup after 30 minutes while pr
   assert.equal(u.tabs.has(8), true);
 });
 
-test('idle maintenance discards non-running and idle background agent tabs safely', async () => {
+test('idle maintenance protects actively running spaces and discards only non-running agent tabs', async () => {
   const h = setup();
   const discarded = [];
   h.chrome.tabs.discard = async id => {
@@ -579,35 +607,27 @@ test('idle maintenance discards non-running and idle background agent tabs safel
   h.tabs.set(90, { id: 90, windowId: 4, url: 'https://example.test/user', active: false });
   await h.spaces.command({ action: 'adopt', spaceId: 'space-one', pageLabel: 'user', tabId: 90, userConfirmed: true }, 'a');
 
-  // Active running task under 3 minutes: nothing discarded.
-  h.advance(THREE_MINUTES - 1);
+  // Actively running space stays protected even after >3 minutes while another space/tab is active.
+  h.advance(THREE_MINUTES * 2);
   await sweep(h);
   assert.deepEqual(discarded, []);
 
-  // Guard refreshes tab 9 activity, so after 1ms it is still active and not discarded.
-  await h.spaces.guard(9, 'a');
-  h.advance(1);
-  await sweep(h);
-  assert.deepEqual(discarded, []);
-
-  // After 3 minutes idle: background agent tab 9 is discarded; active tab 8 and user tab 90 are untouched.
-  h.advance(THREE_MINUTES);
-  await sweep(h);
-  assert.deepEqual(discarded, [9]);
-
-  // Repeating sweep does not re-discard an already discarded tab.
-  await sweep(h);
-  assert.deepEqual(discarded, [9]);
-
-  // In finished state, non-active agent tab is discarded immediately on sweep even before 3 minutes; errors are caught.
+  // Once non-running (e.g. finished with explicit keep:'all'), non-active agent tabs are discarded while user tabs stay intact.
   h.tabs.get(8).active = false;
+  await h.spaces.command({ action: 'finish', spaceId: 'space-one', keep: 'all' }, 'a');
+  await sweep(h);
+  assert.deepEqual(discarded, [8, 9]);
+
+  // Repeating sweep does not re-discard already discarded tabs, and discard errors are caught safely.
+  await sweep(h);
+  assert.deepEqual(discarded, [8, 9]);
+  h.tabs.get(8).discarded = false;
   h.chrome.tabs.discard = async id => {
     discarded.push(id);
     throw new Error('Cannot discard tab');
   };
-  await h.spaces.command({ action: 'finish', spaceId: 'space-one' }, 'a');
   await sweep(h);
-  assert.deepEqual(discarded, [9, 8]);
+  assert.deepEqual(discarded, [8, 9, 8]);
 });
 
 test('global agent page cap blocks new spaces/pages across sessions until pages are released', async () => {
@@ -814,21 +834,23 @@ test('hanging open or retainBackground in one space does not block another space
   assert.equal(a.state, 'interrupted');
   assert.equal(a.pauseReason, 'control-unavailable');
 
-  // Verify windows.create hang also times out cleanly without blocking other bots or leaking quota.
-  const baseCreate = h.chrome.windows.create;
+  // Verify windows.create hang on a fresh instance also times out cleanly without wedging later opens or leaking quota.
+  const hWin = setupMulti({ opTimeoutMs: 80, releaseTimeoutMs: 40 });
+  const baseCreate = hWin.chrome.windows.create;
   let blockedFirst = false;
-  h.chrome.windows.create = async p => {
+  hWin.chrome.windows.create = async p => {
     if (!blockedFirst && p.url.includes('hang-win')) {
       blockedFirst = true;
       return never();
     }
     return baseCreate(p);
   };
-  const hangingWinOpen = h.spaces.command({ action: 'open', url: 'https://example.test/hang-win' }, 'bot-d');
+  const hangingWinOpen = hWin.spaces.command({ action: 'open', url: 'https://example.test/hang-win' }, 'bot-d');
+  const hangingRejection = assert.rejects(hangingWinOpen, /Timed out during chrome\.windows\.create/);
   await new Promise(resolve => setTimeout(resolve, 10));
-  const dHealthy = await h.spaces.command({ action: 'open', url: 'https://example.test/ok-win' }, 'bot-d');
+  const dHealthy = await hWin.spaces.command({ action: 'open', url: 'https://example.test/ok-win' }, 'bot-d');
   assert.equal(dHealthy.state, 'running');
-  await assert.rejects(hangingWinOpen, /Timed out during chrome\.windows\.create/);
+  await hangingRejection;
 });
 
 test('hanging guard or releasePage in one space isolates other spaces and recovers after timeout', async () => {
@@ -1017,4 +1039,127 @@ test('lease maintenance alarm is not reset on worker wake when already registere
   await woken.humanCommand({ action: 'list' });
   const leaseCreatesAfter = h.calls.filter(c => c[0] === 'alarm' && c[1] === 'beat-space-leases').length;
   assert.equal(leaseCreatesAfter, 1);
+});
+
+test('multiple spaces share one Agent window with separate Tab Groups and reset naturally on windows.onRemoved', async () => {
+  const h = setupMulti();
+  const winRemovedListeners = [];
+  h.chrome.windows.onRemoved = { addListener: fn => winRemovedListeners.push(fn) };
+  h.chrome.tabs.group = async p => {
+    const id = p.groupId ?? (h.calls.filter(c => c[0] === 'group-create').length + 1);
+    h.calls.push(['group-create', id, p]);
+    for (const tabId of p.tabIds) if (h.tabs.get(tabId)) h.tabs.get(tabId).groupId = id;
+    return id;
+  };
+  h.chrome.tabGroups.update = async (id, p) => {
+    h.calls.push(['group-update', id, p]);
+  };
+  const spaces = createSpaces(h.chrome, h.cdp, { now: h.now, uuid: (() => { let n = 1; return () => `shared-${n++}`; })() });
+
+  const [a, b] = await Promise.all([
+    spaces.command({ action: 'open', url: 'https://example.test/a', label: 'Search' }, 'claude:p1', null, { caller: 'Claude Code' }),
+    spaces.command({ action: 'open', url: 'https://example.test/b', label: 'Billing' }, 'codex:p2', null, { caller: 'Codex' }),
+  ]);
+  assert.equal(a.windowId, b.windowId, 'Concurrent spaces must share one dedicated Agent window');
+  assert.equal(h.calls.filter(c => c[0] === 'create').length, 1);
+  assert.notEqual(a.groupId, b.groupId);
+  assert.ok(h.calls.some(c => c[0] === 'group-update' && c[1] === a.groupId && c[2].title === '[Claude Code · Search]'));
+  assert.ok(h.calls.some(c => c[0] === 'group-update' && c[1] === b.groupId && c[2].title === '[Codex · Billing]'));
+
+  // Never hijack a mixed window containing unmanaged user tabs.
+  h.tabs.set(999, { id: 999, windowId: a.windowId, url: 'https://example.test/human-tab' });
+  const c = await spaces.command({ action: 'open', url: 'https://example.test/c', label: 'Clean' }, 'bot-c');
+  assert.notEqual(c.windowId, a.windowId, 'Mixed window with unmanaged human tab must not be reused');
+
+  // Closing the Agent window clears agentWindowId naturally via windows.onRemoved.
+  const winId = c.windowId;
+  for (const fn of winRemovedListeners) fn(winId);
+  h.windows.delete(winId);
+  h.tabs.delete(c.tabId);
+  const d = await spaces.command({ action: 'open', url: 'https://example.test/d', label: 'Fresh' }, 'bot-d');
+  assert.notEqual(d.windowId, winId);
+});
+
+test('single-window multi-space focus isolates only the active tab space, avoids minimize fighting, and blocks foreground resume', async () => {
+  const h = setupMulti();
+  const activatedListeners = [];
+  h.chrome.tabs.onActivated = { addListener: fn => activatedListeners.push(fn) };
+  const spaces = createSpaces(h.chrome, h.cdp, { now: h.now, uuid: (() => { let n = 1; return () => `iso-${n++}`; })() });
+
+  const a = await spaces.command({ action: 'open', url: 'https://example.test/a', label: 'Captcha' }, 'bot-a');
+  const b = await spaces.command({ action: 'open', url: 'https://example.test/b', label: 'Monitor' }, 'bot-b');
+  assert.equal(a.windowId, b.windowId);
+
+  // Handoff without pageLabel activates space A's tab before focusing the shared window.
+  await spaces.humanCommand({ action: 'handoff', spaceId: a.spaceId });
+  const tabA = h.tabs.get(a.tabId);
+  const tabB = h.tabs.get(b.tabId);
+  assert.equal(tabA.active, true);
+  tabB.active = false;
+  h.windows.set(a.windowId, { id: a.windowId, state: 'normal', focused: true });
+
+  // Focus event on the shared window must NOT pause Space B whose tab is inactive.
+  h.listeners.focus(a.windowId);
+  await spaces.guard(b.tabId, 'bot-b');
+  assert.equal((await spaces.command({ action: 'status', spaceId: b.spaceId }, 'bot-b')).state, 'running');
+
+  // Opening/resuming Space C while human holds Space A must NOT minimize the shared Agent window.
+  const minBefore = h.calls.filter(c => c[0] === 'window' && c[2].state === 'minimized').length;
+  const c = await spaces.command({ action: 'open', url: 'https://example.test/c', label: 'Side' }, 'bot-c');
+  assert.equal(c.windowId, a.windowId);
+  assert.equal(c.state, 'running');
+  const minAfter = h.calls.filter(c => c[0] === 'window' && c[2].state === 'minimized').length;
+  assert.equal(minAfter, minBefore, 'retain must not minimize shared window while user holds Space A');
+
+  // Switching active tab to Space B inside the focused window pauses Space B only.
+  tabA.active = false;
+  tabB.active = true;
+  for (const fn of activatedListeners) fn({ tabId: b.tabId, windowId: a.windowId });
+  await assert.rejects(spaces.guard(b.tabId, 'bot-b'), /user/);
+  await spaces.guard(c.tabId, 'bot-c');
+
+  // Attempting to resume Space B while its tab is active in the focused human-held window must be blocked.
+  await assert.rejects(
+    spaces.command({ action: 'resume', spaceId: b.spaceId, userConfirmed: true }, 'bot-b'),
+    /active in a focused window/,
+  );
+
+  // Switching focus back to Space A allows Space B to resume cleanly in the background without minimizing.
+  tabB.active = false;
+  tabA.active = true;
+  const resumedB = await spaces.command({ action: 'resume', spaceId: b.spaceId, userConfirmed: true }, 'bot-b');
+  assert.equal(resumedB.state, 'running');
+  assert.equal(h.calls.filter(c => c[0] === 'window' && c[2].state === 'minimized').length, minBefore);
+});
+
+test('finish snapshots review-requested protection before mutating state and retries failed close; deleted spaceId never falls back to regular tabs', async () => {
+  const h = setupMulti();
+  const d = dispatcher(h);
+  const s = await h.spaces.command({ action: 'open', url: 'https://example.test/review', label: 'Review' }, 'a');
+  await h.spaces.command({ action: 'report', spaceId: s.spaceId, message: 'Check form', needsConfirmation: true }, 'a');
+  const finishedReview = await h.spaces.command({ action: 'finish', spaceId: s.spaceId }, 'a');
+  assert.deepEqual(finishedReview.receipt.retained, ['main']);
+  assert.equal(h.tabs.has(s.tabId), true);
+
+  // Default finish deletes space record; subsequent commands with that spaceId fail cleanly instead of falling through.
+  const s2 = await h.spaces.command({ action: 'open', url: 'https://example.test/quick', label: 'Quick' }, 'a');
+  const done2 = await h.spaces.command({ action: 'finish', spaceId: s2.spaceId }, 'a');
+  assert.equal(done2.autoCloseAt, null);
+  assert.equal(h.tabs.has(s2.tabId), false);
+  const stale = await d.send('read_text', { spaceId: s2.spaceId, tabId: s2.tabId }, 'a');
+  assert.equal(stale.ok, false);
+  assert.equal(stale.data.code, 'SPACE_STOPPED');
+  assert.deepEqual(d.effects, []);
+
+  // Failed tab removal during default finish keeps record retryable.
+  const s3 = await h.spaces.command({ action: 'open', url: 'https://example.test/retry', label: 'Retry' }, 'a');
+  const origRemove = h.chrome.tabs.remove;
+  h.chrome.tabs.remove = async () => { throw new Error('Tab busy'); };
+  const partialFinish = await h.spaces.command({ action: 'finish', spaceId: s3.spaceId }, 'a');
+  assert.equal(partialFinish.receipt.failed, 1);
+  assert.equal(h.tabs.has(s3.tabId), true);
+  h.chrome.tabs.remove = origRemove;
+  const closed = await h.spaces.humanCommand({ action: 'close', spaceId: s3.spaceId });
+  assert.equal(closed.removed, 1);
+  assert.equal(h.tabs.has(s3.tabId), false);
 });

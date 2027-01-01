@@ -63,7 +63,7 @@ class TaskSpace {
   handOff() { return this.command('handoff'); }
   resume({ userConfirmed = false } = {}) { return this.command('resume', { userConfirmed }); }
   stop() { return this.command('stop'); }
-  finish({ keep = 'all' } = {}) { return this.command('finish', { keep }); }
+  finish({ keep } = {}) { return this.command('finish', keep === undefined ? {} : { keep }); }
   async waitForControl({ timeout = 300000, interval = 500, signal } = {}) {
     const deadline = Date.now() + Math.min(Math.max(timeout, 1), 3600000);
     do {

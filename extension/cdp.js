@@ -289,7 +289,7 @@ export async function setFileInput(tabId, selector, files) {
 
 //
 
-export async function screenshot(tabId, { full = false } = {}) {
+export async function screenshot(tabId, { full = false, scale = 0.6, quality = 80, timeoutMs = 3000 } = {}) {
   return withL2(tabId, async (sendCommand) => {
     const cmd = (method, params) => {
       if (method !== 'Page.captureScreenshot' || !backgroundTabs.has(tabId)) return sendCommand(method, params);
@@ -297,19 +297,18 @@ export async function screenshot(tabId, { full = false } = {}) {
       return Promise.race([sendCommand(method, params), new Promise((_, reject) => {
         timer = setTimeout(() => reject(new L2Unavailable(
           'Chrome did not render a screenshot while minimized. Use DOM tools, or ask the user to view the page; BeatBrowser will not foreground it automatically.',
-          'BACKGROUND_CAPTURE_UNAVAILABLE')), 3000);
+          'BACKGROUND_CAPTURE_UNAVAILABLE')), timeoutMs);
       })]).finally(() => clearTimeout(timer));
     };
     if (full) {
       const r = await cmd('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
       return { dataUrl: `data:image/png;base64,${r.data}`, scale: 1 };
     }
-    const scale = 0.6;
     const m = await cmd('Page.getLayoutMetrics');
     const v = m.cssVisualViewport || m.visualViewport || {};
     const width = Math.max(1, Math.round(v.clientWidth || 1280)), height = Math.max(1, Math.round(v.clientHeight || 800));
     const r = await cmd('Page.captureScreenshot', {
-      format: 'jpeg', quality: 80, captureBeyondViewport: false,
+      format: 'jpeg', quality, captureBeyondViewport: false,
       clip: { x: 0, y: 0, width, height, scale },
     });
     return { dataUrl: `data:image/jpeg;base64,${r.data}`, scale };

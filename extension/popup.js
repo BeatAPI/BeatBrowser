@@ -1,4 +1,4 @@
-import {taskPresentation, activityLabel} from './workspace-state.js';
+import {taskPresentation, spacePriority, activityLabel} from './workspace-state.js';
 import { mountFastSettings } from './fast-settings.js';
 const ui = globalThis.BeatBrowserUI;
 let language = await ui.read();
@@ -162,15 +162,21 @@ async function control(params) {
 }
 const workspaceButton = document.getElementById('open-workspace');
 if (workspaceButton) {
-  workspaceButton.disabled = true;
-  chrome.windows.getCurrent().then(win => {
-    workspaceButton.disabled = false;
-    workspaceButton.onclick = () => {
-      chrome.sidePanel.open({windowId:win.id}).then(() => window.close()).catch(error => {
-        messageArea.textContent = t('Could not open the sidebar.');
-      });
-    };
-  }).catch(() => { messageArea.textContent = t('Open from the Chrome toolbar.'); });
+  workspaceButton.onclick = async () => {
+    const boardUrl = chrome.runtime.getURL('panel.html');
+    try {
+      const existing = await chrome.tabs.query({ url: boardUrl });
+      if (existing.length) {
+        await chrome.tabs.update(existing[0].id, { active: true });
+        await chrome.windows.update(existing[0].windowId, { focused: true });
+      } else {
+        await chrome.tabs.create({ url: boardUrl, active: true });
+      }
+      window.close();
+    } catch {
+      messageArea.textContent = t('Open from the Chrome toolbar.');
+    }
+  };
 }
 let cleanupBusy = false;
 const clearEnded = document.getElementById('cleanup-ended');
@@ -189,6 +195,50 @@ clearEnded.onclick = () => clean({action:'cleanup-ended'});
 clearAll.onclick = () => {confirmation.hidden = false;};
 document.getElementById('cleanup-cancel').onclick = () => {confirmation.hidden = true;};
 document.getElementById('cleanup-confirm-yes').onclick = () => clean({action:'cleanup-all',userConfirmed:true});
+const GROUP_DOT_COLOR = {
+  purple: '#a855f7', green: '#22c55e', blue: '#3b82f6',
+  orange: '#f97316', red: '#ef4444', yellow: '#eab308', grey: '#64748b',
+};
+
+function buildPreview({ thumbnail, favIconUrl, pageHost, pageTitle, onJump }) {
+  const preview = document.createElement('div');
+  preview.className = 'space-preview';
+  if (onJump) {
+    preview.classList.add('clickable');
+    preview.onclick = onJump;
+  }
+  if (thumbnail) {
+    const img = document.createElement('img');
+    img.className = 'space-thumb';
+    img.src = thumbnail;
+    img.alt = '';
+    preview.append(img);
+    return preview;
+  }
+  const fallback = document.createElement('div');
+  fallback.className = 'space-fallback';
+  if (favIconUrl) {
+    const icon = document.createElement('img');
+    icon.className = 'space-favicon';
+    icon.src = favIconUrl;
+    icon.alt = '';
+    icon.onerror = () => { icon.hidden = true; };
+    fallback.append(icon);
+  }
+  const site = document.createElement('div');
+  site.className = 'space-site';
+  const host = document.createElement('span');
+  host.className = 'space-host';
+  host.textContent = pageHost || 'Chrome';
+  const title = document.createElement('span');
+  title.className = 'space-page-title';
+  title.textContent = pageTitle || pageHost || t('Page');
+  site.append(host, title);
+  fallback.append(site);
+  preview.append(fallback);
+  return preview;
+}
+
 let renderSequence = 0;
 async function refreshSpaces() {
   const sequence = ++renderSequence;
@@ -203,13 +253,15 @@ async function refreshSpaces() {
   }
   root.replaceChildren();
   const spaces=result?.spaces || [];
-  document.getElementById('task-count').textContent=String(spaces.length);
+  const asks=Array.isArray(result?.asks) ? result.asks : [];
+  const totalCount = spaces.length + asks.length;
+  document.getElementById('task-count').textContent=String(totalCount);
   clearEnded.disabled = cleanupBusy || !spaces.some(s=>taskPresentation(s, language).terminal);
   clearAll.disabled = cleanupBusy || !spaces.length;
-  const active=spaces.filter(s=>['opening','running'].includes(s.state)).length;
-  const review=spaces.filter(s=>taskPresentation(s, language).canResume).length;
-  document.getElementById('task-summary').textContent=spaces.length ? t('{active} active · {review} paused',{active,review}) : '';
-  if (!spaces.length) {
+  const active=spaces.filter(s=>['opening','running'].includes(s.state) && !s.ask).length;
+  const attention=spaces.filter(s=>taskPresentation(s, language).needsAttention).length + asks.length;
+  document.getElementById('task-summary').textContent=totalCount ? t('{active} running · {attention} needs you',{active,attention}) : '';
+  if (!totalCount) {
     root.className='empty-space';
     const title=document.createElement('strong');title.textContent=t('No background tasks');
     const description=document.createElement('p');description.textContent=t('Browser pages are listed below.');
@@ -217,12 +269,69 @@ async function refreshSpaces() {
     root.append(icon,title,description);return;
   }
   root.className='';
-  const priority = state => state === 'user' ? 0 : ['stopped','finished'].includes(state) ? 2 : 1;
-  for (const space of [...spaces].reverse().sort((a,b)=>priority(a.state)-priority(b.state)).slice(0,20)) {
+  for (const ask of asks) {
+    const card = document.createElement('div');
+    card.className = 'space space-ask';
+    card.dataset.state = 'user';
+    card.dataset.attention = 'true';
+    const jumpAsk = async () => {
+      try {
+        await control({ action: 'jump-tab', tabId: ask.tabId });
+        showMessage(t('You have control'));
+      } catch {}
+    };
+    const meta = document.createElement('div');
+    meta.className = 'space-meta';
+    const bot = document.createElement('span');
+    bot.className = 'space-bot';
+    const dot = document.createElement('span');
+    dot.className = 'bot-dot';
+    dot.style.background = '#f97316';
+    bot.append(dot, document.createTextNode(ask.botName || 'Agent'));
+    const badge = document.createElement('small');
+    badge.className = 'state-badge attention';
+    badge.textContent = t('Needs You');
+    meta.append(bot, badge);
+    const title = document.createElement('strong');
+    title.textContent = ask.title || ask.pageTitle || t('Your turn');
+    const detail = document.createElement('p');
+    detail.className = 'pause-detail';
+    detail.textContent = ask.prompt || t('Waiting for your input.');
+    const actions = document.createElement('div');
+    actions.className = 'space-actions';
+    const jumpBtn = document.createElement('button');
+    jumpBtn.type = 'button';
+    jumpBtn.dataset.action = 'jump-tab';
+    jumpBtn.textContent = t('Jump');
+    jumpBtn.onclick = jumpAsk;
+    actions.append(jumpBtn);
+    card.append(buildPreview({ ...ask, onJump: jumpAsk }), meta, title, detail, actions);
+    root.append(card);
+  }
+  for (const space of [...spaces].reverse().sort((a,b)=>spacePriority(a, language)-spacePriority(b, language)).slice(0,20)) {
     const card=document.createElement('div');card.className='space';card.dataset.state=space.state;card.dataset.spaceId=space.spaceId;
     const presentation=taskPresentation(space, language);
+    if (presentation.needsAttention) card.dataset.attention='true';
+    const jumpSpace = space.pages?.length ? async () => {
+      try {
+        await control({ action: 'handoff', spaceId: space.spaceId });
+        showMessage(t('You have control'));
+        await refreshSpaces();
+      } catch {}
+    } : null;
+    const meta = document.createElement('div');
+    meta.className = 'space-meta';
+    const bot = document.createElement('span');
+    bot.className = 'space-bot';
+    const dot = document.createElement('span');
+    dot.className = 'bot-dot';
+    dot.style.background = presentation.needsAttention ? '#f97316' : (GROUP_DOT_COLOR[space.groupColor] || '#24724e');
+    bot.append(dot, document.createTextNode(space.botName || 'Agent'));
+    const state=document.createElement('small');
+    state.className = 'state-badge' + (presentation.needsAttention ? ' attention' : '');
+    state.textContent = presentation.needsAttention ? t('Needs You') : presentation.label;
+    meta.append(bot, state);
     const title=document.createElement('strong');title.textContent=space.label;
-    const state=document.createElement('small');state.className='state-badge';state.textContent=presentation.label;
     const detail=document.createElement('p');detail.className='pause-detail';detail.textContent=presentation.detail;detail.hidden=!presentation.detail;
     const progress=document.createElement('p');progress.textContent=space.progress || t(presentation.terminal ? 'Task ended' : 'No updates yet');
     const pageCount=document.createElement('small');pageCount.className='page-count';pageCount.textContent=t('{count} pages',{count:space.pages?.length || 0});
@@ -237,15 +346,15 @@ async function refreshSpaces() {
     notifyLabel.append(notify,document.createTextNode(' '+t('Progress notifications')));
     const actions=document.createElement('div');actions.className='space-actions';
     const choices=[];
-    if (space.pages?.length) choices.push(['handoff',presentation.terminal?'View':'Take over']);
+    if (space.pages?.length) choices.push(['handoff',presentation.terminal?'View':'Jump']);
     if (presentation.terminal) choices.push(['cleanup','Clear']);
     if (presentation.canResume) choices.push(['resume','Continue']);
-    if (!presentation.terminal) choices.push(['stop','Stop']);
+    if (!presentation.terminal) choices.push(['close','Close']);
     for (const [action,label] of choices) {
       const button=document.createElement('button');button.type='button';button.textContent=t(label);button.dataset.action=action;
       button.onclick=async()=>{
         button.disabled=true;
-        if (action === 'cleanup') { await clean({action,spaceId:space.spaceId});return; }
+        if (action === 'cleanup' || action === 'close') { await clean({action,spaceId:space.spaceId});return; }
         try {
           const reply=await control({action,spaceId:space.spaceId});
           showMessage(t(action==='resume' ? (reply.state==='running'?'Control returned':'Control unavailable') : action==='handoff' ? 'You have control' : 'Stopped'), action==='resume' && reply.state!=='running');
@@ -254,7 +363,16 @@ async function refreshSpaces() {
       };
       actions.append(button);
     }
-    card.append(title,state,detail,progress,pageCount);
+    if (isPanel || space.thumbnail || space.pageHost) {
+      card.append(buildPreview({
+        thumbnail: space.thumbnail,
+        favIconUrl: space.favIconUrl,
+        pageHost: space.pageHost,
+        pageTitle: space.pageTitle,
+        onJump: jumpSpace,
+      }));
+    }
+    card.append(meta,title,detail,progress,pageCount);
     if (!presentation.terminal) card.append(notifyLabel);
     card.append(actions);
     if(space.missingPages?.length) {
@@ -334,6 +452,9 @@ chrome.storage.onChanged.addListener((changes,area)=>{
     language=ui.resolve(changes.uiLanguage.newValue);applyLanguage();fastSettingsUI.render();showMessage('');refreshConnection();refreshMark();refreshSpaces().catch(()=>{});
   }
   if(area==='session' && changes.beatTaskSpaces) refreshSpaces().catch(()=>{});
+});
+chrome.runtime.onMessage?.addListener((m) => {
+  if (m?.__hcUi === 'spacesChanged') refreshSpaces().catch(() => {});
 });
 
 const retryPages = document.getElementById('retry-browser-pages');

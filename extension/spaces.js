@@ -1,16 +1,17 @@
 import './ui-language.js';
 import {createResilientStorage} from './resilient-storage.js';
 import {createTaskStore} from './task-store.js';
+import {identityOf, prettyClient} from './identity.js';
 // [INPUT] Identified local sessions and explicit task-window requests.
-// [OUTPUT] Owned background workspaces, lifecycle receipts and delayed ended-task cleanup.
+// [OUTPUT] Owned background workspaces, lifecycle receipts and cleanup.
 // [POS] BeatBrowser execution isolation. [PROTOCOL] No product accounts or job queue.
 const TERMINAL = new Set(['finished', 'stopped']);
 const INACTIVE = new Set(['interrupted', 'recovered', 'expired']);
 const AUTO_CLOSE_MS = 10 * 60 * 1000;
 const STALE_INACTIVE_MS = 30 * 60 * 1000;
-const IDLE_DISCARD_MS = 3 * 60 * 1000;
 const AUTO_CLOSE_ALARM = 'beat-space-cleanup:';
 const LEASE_ALARM = 'beat-space-leases';
+const AGENT_WINDOW_KEY = 'beatAgentWindowId';
 const MAX_PAGES = 16;
 const MAX_GLOBAL_AGENT_PAGES = 10;
 const MAX_EVENTS = 80;
@@ -37,6 +38,7 @@ export function createSpaces(chrome, cdp, {
   releaseTimeoutMs = DEFAULT_RELEASE_TIMEOUT_MS,
   storeTimeoutMs = DEFAULT_STORE_TIMEOUT_MS,
   storage,
+  onChange = () => {},
 } = {}) {
   const localStore = storage || createResilientStorage(chrome, { now });
   const store = createTaskStore(chrome, { now, timeoutMs: storeTimeoutMs, storage: localStore });
@@ -53,10 +55,35 @@ export function createSpaces(chrome, cdp, {
   const pendingOpensByOwner = new Map();
   const sessionCreatedTabs = new Set();
   const sessionOpenedSpaces = new Set();
+  const pendingAgentWindowTabs = new Set();
   const isUnverifiedPartial = spaceId => store.isPartial() && !sessionOpenedSpaces.has(spaceId);
   let pendingAgentPages = 0;
+  let agentWindowId = null;
+  let agentWindowLock = Promise.resolve();
 
   const timed = (promise, label, ms = opTimeoutMs) => withTimeout(promise, ms, `Timed out during ${label}.`);
+
+  const emitChange = () => {
+    try { onChange(); } catch { /* Listener errors never block space transitions. */ }
+  };
+
+  function withAgentWindowLock(fn) {
+    const next = agentWindowLock.then(fn, fn);
+    agentWindowLock = next.catch(() => {});
+    return next;
+  }
+
+  async function setAgentWindowId(id) {
+    agentWindowId = Number.isInteger(id) ? id : null;
+    if (!chrome.storage?.session?.set) return;
+    if (agentWindowId != null) {
+      await timed(chrome.storage.session.set({ [AGENT_WINDOW_KEY]: agentWindowId }), 'chrome.storage.session.set', storeTimeoutMs).catch(() => {});
+    } else if (typeof chrome.storage.session.remove === 'function') {
+      await timed(chrome.storage.session.remove(AGENT_WINDOW_KEY), 'chrome.storage.session.remove', storeTimeoutMs).catch(() => {});
+    } else {
+      await timed(chrome.storage.session.set({ [AGENT_WINDOW_KEY]: null }), 'chrome.storage.session.set', storeTimeoutMs).catch(() => {});
+    }
+  }
 
   function withSpaceLock(spaceId, fn) {
     const prev = spaceLocks.get(spaceId) || Promise.resolve();
@@ -107,17 +134,22 @@ export function createSpaces(chrome, cdp, {
     ).catch(() => {});
   };
 
-  async function saveSpace(s, changedTabId) {
+  async function saveSpace(s, changedTabId, { scheduleAutoClose = true } = {}) {
     const newlyEnded = TERMINAL.has(s.state) && !Number.isFinite(s.endedAt);
     if (newlyEnded) s.endedAt = now();
     await store.saveSpace(s, changedTabId);
-    if (newlyEnded) await scheduleCleanup(s);
+    if (newlyEnded && scheduleAutoClose) await scheduleCleanup(s);
+    emitChange();
   }
 
   async function deleteSpace(spaceId) {
     spaceActivity.delete(spaceId);
     sessionOpenedSpaces.delete(spaceId);
+    if (typeof chrome.alarms?.clear === 'function') {
+      void Promise.resolve().then(() => chrome.alarms.clear(`${AUTO_CLOSE_ALARM}${spaceId}`)).catch(() => {});
+    }
     await store.removeSpace(spaceId);
+    emitChange();
   }
 
   const fail = message => { throw Object.assign(new Error(message), { code: 'SPACE_STOPPED' }); };
@@ -129,7 +161,6 @@ export function createSpaces(chrome, cdp, {
     if (tabId != null) pageActivity.set(tabId, at);
   };
   const spaceActivityAt = s => Math.max(spaceActivity.get(s.id) || 0, s.lastActivityAt || 0, s.updatedAt || 0);
-  const pageActivityAt = (s, page) => Math.max(pageActivity.get(page.tabId) || 0, page.lastActivityAt || 0, spaceActivityAt(s));
   const globalAgentPages = spaces => Object.values(spaces)
     .filter(s => !TERMINAL.has(s.state))
     .reduce((sum, s) => sum + pages(s).filter(page => page.openedBy === 'agent').length, 0);
@@ -137,8 +168,66 @@ export function createSpaces(chrome, cdp, {
     .filter(s => s.owner === sid && !TERMINAL.has(s.state)).length + (pendingOpensByOwner.get(sid) || 0);
   const totalGlobalAgentPages = spaces => globalAgentPages(spaces) + pendingAgentPages;
 
+  function resolveBotName(raw, sid) {
+    const label = raw && String(raw).trim().toLowerCase() !== 'unknown'
+      ? prettyClient(raw)
+      : identityOf(sid).label;
+    const normalized = !label || label === 'AI agent' ? 'Agent' : label;
+    return normalized.slice(0, 32);
+  }
+
+  function groupTitleOf(s) {
+    const bot = String(s.botName || 'Agent').trim() || 'Agent';
+    const task = String(s.label || 'Task').trim() || 'Task';
+    const full = `[${bot} · ${task}]`;
+    return full.length > 40 ? full.slice(0, 39) + '…' : full;
+  }
+
+  function groupColorOf(s) {
+    if (s.state === 'user' || s.state === 'interrupted' || s.state === 'expired') return 'orange';
+    return s.groupColor || identityOf(s.owner, s.botName).group || 'blue';
+  }
+
+  async function syncSpaceGroup(s, targetTabIds) {
+    if (!chrome.tabs?.group || !chrome.tabGroups?.update) return;
+    if (!Number.isInteger(s.windowId)) return;
+    const ids = (targetTabIds || pages(s).map(p => p.tabId)).filter(Number.isInteger);
+    if (!ids.length) return;
+    try {
+      let groupId = Number.isInteger(s.groupId) && s.groupId >= 0 ? s.groupId : null;
+      if (groupId != null) {
+        try {
+          groupId = await timed(chrome.tabs.group({ groupId, tabIds: ids }), `chrome.tabs.group(${groupId})`, releaseTimeoutMs);
+        } catch {
+          groupId = await timed(
+            chrome.tabs.group({ createProperties: { windowId: s.windowId }, tabIds: ids }),
+            'chrome.tabs.group',
+            releaseTimeoutMs,
+          );
+        }
+      } else {
+        groupId = await timed(
+          chrome.tabs.group({ createProperties: { windowId: s.windowId }, tabIds: ids }),
+          'chrome.tabs.group',
+          releaseTimeoutMs,
+        );
+      }
+      if (Number.isInteger(groupId) && groupId >= 0) {
+        s.groupId = groupId;
+        await timed(
+          chrome.tabGroups.update(groupId, { title: groupTitleOf(s), color: groupColorOf(s), collapsed: false }),
+          `chrome.tabGroups.update(${groupId})`,
+          releaseTimeoutMs,
+        ).catch(() => {});
+      }
+    } catch { /* Chrome tab-group edits can transiently fail during drag or close; never block task execution. */ }
+  }
+
   const publicSpace = s => ({
-    spaceId: s.id, label: s.label, windowId: s.windowId,
+    spaceId: s.id, label: s.label, botName: s.botName || resolveBotName(null, s.owner),
+    groupColor: s.groupColor || identityOf(s.owner, s.botName).group || 'blue',
+    groupId: Number.isInteger(s.groupId) ? s.groupId : null,
+    windowId: s.windowId,
     tabId: pages(s)[0]?.tabId ?? null, pages: pages(s).map(({ label, tabId, openedBy, handedToUser }) => ({ label, tabId, openedBy, handedToUser })),
     missingPages: (s.missingPages || []).map(p => ({ label: p.label })), recovered: !!s.recovered,
     state: s.state, expiresAt: s.expiresAt, progress: s.progress || '',
@@ -183,12 +272,19 @@ export function createSpaces(chrome, cdp, {
     return page.openedBy !== 'agent' || page.handedToUser || tab.windowId !== s.windowId;
   }
 
-  async function pause(s, state, reason = state) {
+  async function pause(s, state, reason = state, { scheduleAutoClose = true } = {}) {
     s.state = state;
     s.pauseReason = reason;
     record(s, state, { reason });
     // Persist the gate before releasing CDP, so the next command cannot proceed.
-    await saveSpace(s);
+    await saveSpace(s, undefined, { scheduleAutoClose });
+    if (!TERMINAL.has(state) && Number.isInteger(s.groupId) && s.groupId >= 0 && chrome.tabGroups?.update) {
+      await timed(
+        chrome.tabGroups.update(s.groupId, { color: groupColorOf(s) }),
+        `chrome.tabGroups.update(${s.groupId})`,
+        releaseTimeoutMs,
+      ).catch(() => {});
+    }
     await Promise.allSettled(pages(s).map(p => releasePage(p.tabId)));
   }
 
@@ -205,10 +301,17 @@ export function createSpaces(chrome, cdp, {
     return store.read();
   }
 
-  async function guard(tabId, sid, { mayFocus = false } = {}) {
+  async function guard(tabId, sid, { mayFocus = false, spaceId } = {}) {
     await ensureReady();
     const snapshot = store.peek() || await store.read();
-    const hit = Object.values(snapshot).find(s => pages(s).some(p => p.tabId === tabId));
+    let hit = null;
+    if (spaceId) {
+      hit = snapshot[spaceId] || null;
+      if (!hit) fail('Unknown or ended TaskSpace; start a new TaskSpace instead.');
+      if (tabId != null && !pages(hit).some(p => p.tabId === tabId)) fail('Tab does not belong to this TaskSpace.');
+    } else {
+      hit = Object.values(snapshot).find(s => pages(s).some(p => p.tabId === tabId)) || null;
+    }
     if (!hit) {
       if (store.isPartial() && !sessionCreatedTabs.has(tabId)) {
         fail('TaskSpace storage is temporarily unavailable; existing tabs are protected until archived ownership is verified.');
@@ -217,10 +320,18 @@ export function createSpaces(chrome, cdp, {
     }
     return withSpaceLock(hit.id, async () => {
       const s = await store.getSpace(hit.id);
-      if (!s || !pages(s).some(p => p.tabId === tabId)) return;
+      if (!s) {
+        if (spaceId) fail('Unknown or ended TaskSpace; start a new TaskSpace instead.');
+        return;
+      }
+      if (tabId != null && !pages(s).some(p => p.tabId === tabId)) {
+        if (spaceId) fail('Tab does not belong to this TaskSpace.');
+        return;
+      }
       if (s.owner !== sid) fail('This task page belongs to another session.');
       await validateRunning(s);
       if (mayFocus) fail('This operation would foreground a task window. Use an explicit TaskSpace handoff instead.');
+      if (tabId == null) return;
       const tab = await timed(chrome.tabs.get(tabId), `chrome.tabs.get(${tabId})`);
       if (tab.windowId !== s.windowId) {
         await pause(s, 'user', 'page-moved');
@@ -244,16 +355,41 @@ export function createSpaces(chrome, cdp, {
     return label;
   }
 
+  async function isWindowHumanActive(windowId, excludeSpaceId) {
+    const spaces = store.peek() || await store.read();
+    const otherHumanSpace = Object.values(spaces).some(other =>
+      other.id !== excludeSpaceId
+      && other.windowId === windowId
+      && !TERMINAL.has(other.state)
+      && (other.state === 'user' || pages(other).some(p => p.handedToUser))
+    );
+    if (otherHumanSpace) return true;
+    const win = await timed(chrome.windows.get(windowId), `chrome.windows.get(${windowId})`, releaseTimeoutMs).catch(() => null);
+    if (!win || win.focused !== true || win.state === 'minimized') return false;
+    const winTabs = await timed(chrome.tabs.query({ windowId }), `chrome.tabs.query(${windowId})`, releaseTimeoutMs).catch(() => []);
+    const managedIds = new Set(Object.values(spaces).flatMap(sp => pages(sp).map(p => p.tabId)));
+    return winTabs.some(t => t.active === true && !managedIds.has(t.id));
+  }
+
   async function retain(s) {
     try {
       for (const p of pages(s)) {
         await timed(cdp.retainBackground(p.tabId), `cdp.retainBackground(${p.tabId})`);
       }
-      // Setting focused:false here brings another window forward (Chrome API).
-      // Minimize alone: never manipulate the user's window stacking order.
-      await timed(chrome.windows.update(s.windowId, { state: 'minimized' }), `chrome.windows.update(${s.windowId})`);
+      // Minimize only when no human is actively holding another space/tab in the shared Agent window.
+      // Setting focused:false brings another window forward (Chrome API), so never pass focused.
+      if (!(await isWindowHumanActive(s.windowId, s.id))) {
+        await timed(chrome.windows.update(s.windowId, { state: 'minimized' }), `chrome.windows.update(${s.windowId})`);
+      }
       s.state = 'running';
       s.pauseReason = null;
+      if (Number.isInteger(s.groupId) && s.groupId >= 0 && chrome.tabGroups?.update) {
+        await timed(
+          chrome.tabGroups.update(s.groupId, { color: groupColorOf(s) }),
+          `chrome.tabGroups.update(${s.groupId})`,
+          releaseTimeoutMs,
+        ).catch(() => {});
+      }
     } catch {
       s.state = 'interrupted';
       s.pauseReason = 'control-unavailable';
@@ -262,15 +398,85 @@ export function createSpaces(chrome, cdp, {
   }
 
   async function unmarkPage(s, tab) {
-    if (!s.groupTitle || !tab || tab.windowId !== s.windowId || tab.groupId !== s.groupId) return;
-    const group = await timed(chrome.tabGroups.get(s.groupId), `chrome.tabGroups.get(${s.groupId})`).catch(() => null);
-    if (group?.title === s.groupTitle && group.windowId === s.windowId) {
-      // Closing a group can save it in Chrome. Ungroup our own page first.
-      await timed(chrome.tabs.ungroup(tab.id), `chrome.tabs.ungroup(${tab.id})`);
+    if (!tab || tab.windowId !== s.windowId || !Number.isInteger(tab.groupId) || tab.groupId < 0) return;
+    if (s.groupTitle) {
+      const group = await timed(chrome.tabGroups.get(tab.groupId), `chrome.tabGroups.get(${tab.groupId})`).catch(() => null);
+      if (group?.title === s.groupTitle && group.windowId === s.windowId) {
+        await timed(chrome.tabs.ungroup(tab.id), `chrome.tabs.ungroup(${tab.id})`).catch(() => {});
+      }
+      return;
+    }
+    if (Number.isInteger(s.groupId) && tab.groupId === s.groupId) {
+      const group = await timed(chrome.tabGroups.get(s.groupId), `chrome.tabGroups.get(${s.groupId})`).catch(() => null);
+      if (!group || group.windowId === s.windowId) {
+        // Best-effort ungroup before closing/releasing so Chrome is less likely to keep stale groups.
+        await timed(chrome.tabs.ungroup(tab.id), `chrome.tabs.ungroup(${tab.id})`).catch(() => {});
+      }
     }
   }
 
-  async function open(p, sid) {
+  async function findReusableAgentWindow() {
+    let candidateId = agentWindowId;
+    if (candidateId == null && chrome.storage?.session?.get) {
+      const got = await timed(chrome.storage.session.get(AGENT_WINDOW_KEY), 'chrome.storage.session.get', storeTimeoutMs).catch(() => ({}));
+      if (Number.isInteger(got?.[AGENT_WINDOW_KEY])) candidateId = got[AGENT_WINDOW_KEY];
+    }
+    if (candidateId == null) return null;
+    const win = await timed(chrome.windows.get(candidateId), `chrome.windows.get(${candidateId})`).catch(() => null);
+    if (!win || (win.type !== undefined && win.type !== 'normal')) {
+      await setAgentWindowId(null);
+      return null;
+    }
+    const [winTabs, spaces] = await Promise.all([
+      timed(chrome.tabs.query({ windowId: candidateId }), `chrome.tabs.query(${candidateId})`).catch(() => null),
+      store.read(),
+    ]);
+    if (!winTabs || !winTabs.length) {
+      await setAgentWindowId(null);
+      return null;
+    }
+    // Reuse only a verified Agent window; never hijack a window containing unmanaged human tabs.
+    const managedTabIds = new Set(Object.values(spaces).flatMap(sp => pages(sp).map(pg => pg.tabId)));
+    if (!winTabs.every(t => managedTabIds.has(t.id) || pendingAgentWindowTabs.has(t.id))) {
+      await setAgentWindowId(null);
+      return null;
+    }
+    agentWindowId = candidateId;
+    return candidateId;
+  }
+
+  async function openTabInAgentWindow(url) {
+    return withAgentWindowLock(async () => {
+      const reusableId = await findReusableAgentWindow();
+      if (reusableId != null) {
+        try {
+          const tab = await timed(
+            chrome.tabs.create({ windowId: reusableId, url, active: false }),
+            'chrome.tabs.create',
+          );
+          if (tab) {
+            pendingAgentWindowTabs.add(tab.id);
+            return { windowId: reusableId, tab };
+          }
+        } catch {
+          await setAgentWindowId(null);
+        }
+      }
+      // Request minimized creation for the single dedicated Agent window.
+      // No focused/bounds overrides; do not manipulate the user's window stacking order.
+      const win = await timed(
+        chrome.windows.create({ url, state: 'minimized', type: 'normal' }),
+        'chrome.windows.create',
+      );
+      const tab = win.tabs?.[0] || (await timed(chrome.tabs.query({ windowId: win.id }), `chrome.tabs.query(${win.id})`))[0];
+      if (!tab) fail('Task window did not supply a page.');
+      pendingAgentWindowTabs.add(tab.id);
+      await setAgentWindowId(win.id);
+      return { windowId: win.id, tab };
+    });
+  }
+
+  async function open(p, sid, ctx = {}) {
     webUrl(p.url);
     await ensureReady();
     const spaces = store.peek() || await store.read();
@@ -282,6 +488,7 @@ export function createSpaces(chrome, cdp, {
     pendingOpensByOwner.set(sid, (pendingOpensByOwner.get(sid) || 0) + 1);
     pendingAgentPages += 1;
     let reserved = true;
+    let openedTabId = null;
     const releaseReservation = () => {
       if (!reserved) return;
       reserved = false;
@@ -292,18 +499,15 @@ export function createSpaces(chrome, cdp, {
     };
 
     try {
-      // Request minimized creation; native focus behavior still needs headed acceptance.
-      // No focused/bounds overrides; do not restore focus after the fact.
-      const win = await timed(
-        chrome.windows.create({ url: p.url, state: 'minimized', type: 'normal' }),
-        'chrome.windows.create',
-      );
-      const tab = win.tabs?.[0] || (await timed(chrome.tabs.query({ windowId: win.id }), `chrome.tabs.query(${win.id})`))[0];
-      if (!tab) fail('Task window did not supply a page.');
+      const { windowId, tab } = await openTabInAgentWindow(p.url);
+      openedTabId = tab.id;
       const at = now();
+      const botName = resolveBotName(p.agentName || ctx.caller, sid);
+      const groupColor = identityOf(sid, botName).group || 'blue';
       const s = {
-        id: uuid(), owner: sid, label: String(p.label || 'BeatBrowser task').slice(0, 80),
-        windowId: win.id, tabId: tab.id, pages: [{ label: 'main', tabId: tab.id, openedBy: 'agent', lastActivityAt: at }],
+        id: uuid(), owner: sid, botName, groupColor,
+        label: String(p.label || 'BeatBrowser task').slice(0, 80),
+        windowId, tabId: tab.id, pages: [{ label: 'main', tabId: tab.id, openedBy: 'agent', lastActivityAt: at }],
         state: 'opening', expiresAt: at + Math.min(Math.max(Number(p.leaseMs) || 900000, 30000), 3600000),
         notifications: p.notifications === true,
         reportIntervalMs: Math.min(Math.max(Number(p.reportIntervalMs) || 300000, 60000), 3600000),
@@ -313,13 +517,16 @@ export function createSpaces(chrome, cdp, {
         sessionOpenedSpaces.add(s.id);
         touchSpace(s, tab.id);
         await saveSpace(s);
+        pendingAgentWindowTabs.delete(tab.id);
         releaseReservation();
+        await syncSpaceGroup(s, [tab.id]);
         await retain(s);
         record(s, 'opened', { tabId: tab.id });
         await saveSpace(s);
         return publicSpace(s);
       });
     } finally {
+      if (openedTabId != null) pendingAgentWindowTabs.delete(openedTabId);
       releaseReservation();
     }
   }
@@ -364,6 +571,7 @@ export function createSpaces(chrome, cdp, {
           releaseReservation();
         }
       }
+      await syncSpaceGroup(s, [tab.id]);
       try { await timed(cdp.retainBackground(tab.id), `cdp.retainBackground(${tab.id})`); }
       catch { await pause(s, 'interrupted'); }
       record(s, 'page-added', { pageLabel: label, tabId: tab.id });
@@ -390,25 +598,57 @@ export function createSpaces(chrome, cdp, {
     return publicSpace(s);
   }
 
-  async function finish(s, p) {
-    const keep = p.keep === undefined ? 'all' : p.keep;
-    if (keep !== 'all' && (!Array.isArray(keep) || !keep.every(label => pages(s).some(page => page.label === label)))) fail('keep must be all or a list of managed page labels.');
-    if (s.state !== 'stopped') await pause(s, 'finished');
-    const retained = [], closed = [];
+  async function finish(s, p = {}) {
+    const keep = p.keep === undefined ? [] : p.keep;
+    if (keep !== 'all' && (!Array.isArray(keep) || !keep.every(label => pages(s).some(page => page.label === label)))) {
+      fail('keep must be all or a list of managed page labels.');
+    }
+    // Snapshot human-protected state before mutating space state or pauseReason.
+    const humanHeld = s.pauseReason === 'handoff' || s.pauseReason === 'review-requested';
+    if (humanHeld) {
+      for (const page of pages(s)) page.handedToUser = true;
+    }
+    const explicitKeep = keep === 'all' || (Array.isArray(keep) && keep.length > 0);
+    if (s.state !== 'stopped') {
+      await pause(s, 'finished', 'finished', { scheduleAutoClose: explicitKeep || humanHeld });
+    }
+    const retained = [], closed = [], failed = [];
     for (const page of pages(s)) {
       let tab;
       try { tab = await timed(chrome.tabs.get(page.tabId), `chrome.tabs.get(${page.tabId})`); }
       catch (error) {
-        if (!/No tab with id|Invalid tab ID/i.test(error.message)) throw error;
+        if (/No tab with id|Invalid tab ID/i.test(error.message)) continue;
+        failed.push(page);
+        continue;
       }
       if (!tab) continue;
-      // Unmanaged tabs are never touched; user/popup/moved pages are protected.
-      if (keep === 'all' || keep.includes(page.label) || protectedPage(s, page, tab)) retained.push(page.label);
-      else {
-        await unmarkPage(s, tab);
-        await timed(chrome.tabs.remove(page.tabId), `chrome.tabs.remove(${page.tabId})`);
-        closed.push(page.label);
+      // Unmanaged tabs are never touched; user/popup/moved/handed-over pages are protected.
+      if (keep === 'all' || keep.includes(page.label) || humanHeld || protectedPage(s, page, tab)) {
+        retained.push(page.label);
+      } else {
+        try {
+          await unmarkPage(s, tab);
+          await timed(chrome.tabs.remove(page.tabId), `chrome.tabs.remove(${page.tabId})`);
+          pageActivity.delete(page.tabId);
+          closed.push(page.label);
+        } catch {
+          failed.push(page);
+        }
       }
+    }
+    if (failed.length) {
+      const keptPages = pages(s).filter(page => retained.includes(page.label));
+      s.pages = [...keptPages, ...failed];
+      record(s, 'cleanup-incomplete', { retained, closed });
+      await saveSpace(s);
+      return { ...publicSpace(s), receipt: { retained, closed, failed: failed.length, finishedAt: now() } };
+    }
+    if (!retained.length) {
+      s.pages = [];
+      record(s, 'receipt', { retained, closed });
+      await notify(s, 'BeatBrowser · Completed');
+      await deleteSpace(s.id);
+      return { ...publicSpace(s), autoCloseAt: null, receipt: { retained, closed, finishedAt: now() } };
     }
     s.pages = pages(s).filter(page => retained.includes(page.label));
     record(s, 'receipt', { retained, closed });
@@ -459,7 +699,7 @@ export function createSpaces(chrome, cdp, {
     return { removed: failed.length ? 0 : 1, closed: closed.length, kept: kept.length, failed: failed.length };
   }
 
-  async function command(p, sid, requestTabId) {
+  async function command(p, sid, requestTabId, ctx = {}) {
     if (!sid) fail('TaskSpace requires an identified local session.');
     if (p.action === 'list') {
       await ensureReady();
@@ -468,7 +708,7 @@ export function createSpaces(chrome, cdp, {
       const spaces = await store.read();
       return withStorageDiagnostic({ spaces: Object.values(spaces).filter(s => s.owner === sid || s.recovered).map(s => ({ ...publicSpace(s), owned: s.owner === sid })) });
     }
-    if (p.action === 'open') return open(p, sid);
+    if (p.action === 'open') return open(p, sid, ctx);
     if (['status', 'pages', 'events'].includes(p.action)) {
       await ensureReady();
       await drainSet(pendingSpaceEvents.get(p.spaceId));
@@ -518,18 +758,18 @@ export function createSpaces(chrome, cdp, {
       } else if (p.action === 'notifications') {
         s.notifications = p.notifications === true;
       } else if (p.action === 'stop' || p.action === 'handoff') {
-        if (!TERMINAL.has(s.state)) await pause(s, p.action === 'stop' ? 'stopped' : 'user', p.action === 'stop' ? 'stopped' : 'handoff');
         if (p.action === 'handoff') {
           if (!pages(s).length) fail('No linked page remains.');
+          const targetPage = p.pageLabel ? pages(s).find(page => page.label === p.pageLabel) : pages(s)[0];
+          if (!targetPage) fail('This page is no longer managed.');
+          const tab = await timed(chrome.tabs.get(targetPage.tabId), `chrome.tabs.get(${targetPage.tabId})`);
+          if (tab.windowId !== s.windowId) fail('The page moved; inspect its current window manually.');
+          if (!TERMINAL.has(s.state)) await pause(s, 'user', 'handoff');
           for (const page of pages(s)) if (!p.pageLabel || page.label === p.pageLabel) page.handedToUser = true;
-          if (p.pageLabel) {
-            const page = pages(s).find(page => page.label === p.pageLabel);
-            if (!page) fail('This page is no longer managed.');
-            const tab = await timed(chrome.tabs.get(page.tabId), `chrome.tabs.get(${page.tabId})`);
-            if (tab.windowId !== s.windowId) fail('The page moved; inspect its current window manually.');
-            await timed(chrome.tabs.update(page.tabId, { active: true }), `chrome.tabs.update(${page.tabId})`);
-          }
+          await timed(chrome.tabs.update(targetPage.tabId, { active: true }), `chrome.tabs.update(${targetPage.tabId})`);
           await timed(chrome.windows.update(s.windowId, { state: 'normal', focused: true }), `chrome.windows.update(${s.windowId})`);
+        } else {
+          if (!TERMINAL.has(s.state)) await pause(s, 'stopped', 'stopped');
         }
       } else if (p.action === 'resume') {
         if (p.userConfirmed !== true) fail('Resume requires userConfirmed:true after the user asks to return control.');
@@ -539,9 +779,17 @@ export function createSpaces(chrome, cdp, {
         if (tabId != null && (!pages(s).some(page => page.tabId === tabId) || (p.tabId != null && p.tabId !== tabId))) {
           fail('Resume requires a linked page of this TaskSpace.');
         }
+        const liveTabs = [];
         for (const page of pages(s)) {
           const tab = await timed(chrome.tabs.get(page.tabId), `chrome.tabs.get(${page.tabId})`);
           if (tab.windowId !== s.windowId) fail('The task page moved out of its window; start a new task instead.');
+          liveTabs.push(tab);
+        }
+        if (await isWindowHumanActive(s.windowId, s.id)) {
+          const win = await timed(chrome.windows.get(s.windowId), `chrome.windows.get(${s.windowId})`, releaseTimeoutMs).catch(() => null);
+          if (win && win.focused === true && win.state !== 'minimized' && liveTabs.some(t => t.active === true)) {
+            fail('This task page is active in a focused window; switch to another tab before resuming.');
+          }
         }
         await retain(s);
         if (s.state === 'running') { s.recovered = false; for (const page of pages(s)) page.handedToUser = false; }
@@ -556,11 +804,10 @@ export function createSpaces(chrome, cdp, {
 
   async function discardIdlePages(s) {
     if (typeof chrome.tabs?.discard !== 'function') return;
-    if (s.pauseReason === 'handoff') return;
-    const inactiveOrTerminal = TERMINAL.has(s.state) || INACTIVE.has(s.state);
+    // Never reclaim tabs belonging to actively running or human-held Spaces in the shared window.
+    if (s.state === 'running' || s.state === 'opening' || s.pauseReason === 'handoff') return;
     for (const page of pages(s)) {
       if (page.openedBy !== 'agent' || page.handedToUser) continue;
-      if (!inactiveOrTerminal && now() - pageActivityAt(s, page) < IDLE_DISCARD_MS) continue;
       try {
         const tab = await timed(chrome.tabs.get(page.tabId), `chrome.tabs.get(${page.tabId})`, releaseTimeoutMs);
         if (tab && tab.windowId === s.windowId && !tab.active && !tab.discarded) {
@@ -647,18 +894,26 @@ export function createSpaces(chrome, cdp, {
     })().catch(() => {}));
   });
 
-  function dispatchFocusPause(windowId, spaceIds) {
+  function dispatchFocusPause(windowId, spaceIds, expectedTabId = null) {
     for (const spaceId of spaceIds) {
       trackSpaceEvent(spaceId, withSpaceLock(spaceId, async () => {
         const s = await store.getSpace(spaceId);
         if (!s || s.windowId !== windowId || s.state !== 'running') return;
-        // macOS can deliver a queued activation after creation/minimization.
-        // Check the current window instead of attributing the event to a person.
-        // If inspection fails, keep the conservative pause below.
+        // Re-check current focus, minimized state and active tab ownership under the lock.
         try {
           const win = await timed(chrome.windows.get(windowId), `chrome.windows.get(${windowId})`);
           if (win.focused === false || win.state === 'minimized') return;
-        } catch { /* Unknown current focus: pause rather than continuing input. */ }
+          const winTabs = await timed(chrome.tabs.query({ windowId }), `chrome.tabs.query(${windowId})`);
+          const activeTab = winTabs.find(t => t.active === true);
+          if (activeTab) {
+            if (expectedTabId != null && activeTab.id !== expectedTabId) return;
+            if (!pages(s).some(p => p.tabId === activeTab.id)) return;
+          } else if (expectedTabId != null && !pages(s).some(p => p.tabId === expectedTabId)) {
+            return;
+          } else if (spaceIds.length > 1) {
+            return;
+          }
+        } catch { /* Unknown current focus: pause conservatively rather than continuing input. */ }
         await pause(s, 'user', 'window-focused');
       }).catch(() => {}));
     }
@@ -678,6 +933,29 @@ export function createSpaces(chrome, cdp, {
       const ids = Object.values(spaces).filter(s => s.windowId === windowId && s.state === 'running').map(s => s.id);
       if (ids.length) dispatchFocusPause(windowId, ids);
     })().catch(() => {});
+  });
+
+  chrome.tabs.onActivated?.addListener(({ tabId, windowId } = {}) => {
+    if (headless || !Number.isInteger(tabId) || !Number.isInteger(windowId)) return;
+    const cached = store.peek();
+    if (cached) {
+      const ids = Object.values(cached)
+        .filter(s => s.windowId === windowId && s.state === 'running' && pages(s).some(p => p.tabId === tabId))
+        .map(s => s.id);
+      if (ids.length) dispatchFocusPause(windowId, ids, tabId);
+      return;
+    }
+    void (async () => {
+      const spaces = await readSpaces();
+      const ids = Object.values(spaces)
+        .filter(s => s.windowId === windowId && s.state === 'running' && pages(s).some(p => p.tabId === tabId))
+        .map(s => s.id);
+      if (ids.length) dispatchFocusPause(windowId, ids, tabId);
+    })().catch(() => {});
+  });
+
+  chrome.windows.onRemoved?.addListener(windowId => {
+    if (windowId === agentWindowId) void setAgentWindowId(null);
   });
 
   function dispatchTabRemoved(tabId, spaceIds) {
@@ -870,6 +1148,15 @@ export function createSpaces(chrome, cdp, {
         return publicSpace(s);
       });
     }
+    if (p.action === 'close') {
+      await ensureReady();
+      if (!p.spaceId) fail('TaskSpace no longer exists.');
+      return withSpaceLock(p.spaceId, async () => {
+        const s = await store.getSpace(p.spaceId);
+        if (!s) return { removed: 0, closed: 0, kept: 0, failed: 0 };
+        return cleanupSpace(s, { dueNow: true });
+      });
+    }
     if (!['handoff', 'resume', 'stop', 'notifications', 'events'].includes(p.action)) fail('Unknown human control.');
     await ensureReady();
     const s = await store.getSpace(p.spaceId);
@@ -903,5 +1190,7 @@ export function createSpaces(chrome, cdp, {
     })));
   }
 
-  return { command, guard, contains, humanCommand, ownerEnded, bridgeLost };
+  const peek = () => store.peek();
+
+  return { command, guard, contains, humanCommand, ownerEnded, bridgeLost, peek };
 }
