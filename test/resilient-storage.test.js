@@ -1193,3 +1193,32 @@ test('bridge tracks extension storage_health transitions and exposes degraded st
   assert.equal(agent3.messages[0].storage, undefined);
   assert.equal(agent3.messages[0].extensions[0].storage, undefined);
 });
+
+test('adopt enforces partial archive guard and never attaches CDP to unknown pre-existing tabs when local storage is unreadable', async () => {
+  const h = createIntegratedHarness({ failLocal: false });
+
+  // Seed space A on disk, then cold-restart with broken LevelDB (partial=true, session cleared).
+  const spaceA = await h.send('spaces', { action: 'open', url: 'https://example.test/archived-a', label: 'Archived A' }, 'owner-a');
+  assert.equal(spaceA.ok, true);
+  h.mock.control.failLocalGet = true;
+  h.mock.control.failLocalSet = true;
+  h.held.clear();
+  h.restartWorker({ clearSession: true });
+
+  // Open a fresh space B while partial=true, then put pre-existing tab into B's window and attempt adopt.
+  const spaceB = await h.send('spaces', { action: 'open', url: 'https://example.test/fresh-b', label: 'Fresh B' }, 'owner-b');
+  assert.equal(spaceB.ok, true);
+  const preExistingTabId = spaceA.data.tabId;
+  h.tabs.get(preExistingTabId).windowId = spaceB.data.windowId;
+
+  const adopted = await h.send(
+    'spaces',
+    { action: 'adopt', spaceId: spaceB.data.spaceId, tabId: preExistingTabId, pageLabel: 'hijack', userConfirmed: true },
+    'owner-b',
+    preExistingTabId,
+  );
+  assert.equal(adopted.ok, false);
+  assert.equal(adopted.data.code, 'SPACE_STOPPED');
+  assert.match(adopted.data.message, /temporarily unavailable|protected/i);
+  assert.equal(h.held.has(preExistingTabId), false, 'CDP must never attach to an unverified pre-existing tab during partial mode');
+});

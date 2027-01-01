@@ -1344,3 +1344,147 @@ test('syncSpaceGroup rebuilds from all live same-window members after ungrouping
   assert.equal(groupUpdates.some(([id]) => id === staleGroupId), false, 'Must never update stale groupId from old window');
   void restarted;
 });
+
+test('delayed tabs.create during concurrent new-page + open shares one Agent window without spawning duplicates', async () => {
+  const h = setupMulti();
+  const a = await h.spaces.command({ action: 'open', url: 'https://example.test/a', label: 'A' }, 'bot-a');
+  assert.equal(h.calls.filter(c => c[0] === 'create').length, 1);
+
+  // Delay tabs.create AFTER Chrome inserts the tab into the window, and delay session.get on open.
+  const origCreate = h.chrome.tabs.create;
+  const origSessGet = h.chrome.storage.session.get;
+  let delayedTabCreate = false;
+  h.chrome.tabs.create = async p => {
+    const tab = await origCreate(p);
+    if (!delayedTabCreate && p.url.includes('/slow-new-page')) {
+      delayedTabCreate = true;
+      await new Promise(r => setTimeout(r, 25));
+    }
+    return tab;
+  };
+  let delayedSessGet = false;
+  h.chrome.storage.session.get = async (...args) => {
+    if (!delayedSessGet) {
+      delayedSessGet = true;
+      await new Promise(r => setTimeout(r, 10));
+    }
+    return origSessGet(...args);
+  };
+
+  const [np, b] = await Promise.all([
+    h.spaces.command({ action: 'new-page', spaceId: a.spaceId, pageLabel: 'slow', url: 'https://example.test/slow-new-page' }, 'bot-a'),
+    (async () => {
+      await new Promise(r => setTimeout(r, 5));
+      return h.spaces.command({ action: 'open', url: 'https://example.test/b', label: 'B' }, 'bot-b');
+    })(),
+  ]);
+  h.chrome.tabs.create = origCreate;
+  h.chrome.storage.session.get = origSessGet;
+
+  assert.equal(np.pages.length, 2);
+  assert.equal(b.windowId, a.windowId);
+  assert.equal(h.calls.filter(c => c[0] === 'create').length, 1);
+});
+
+test('restart with a relinked user-only window never adopts that user window as the Agent window', async () => {
+  const h = setupMulti();
+  const s = await h.spaces.command({ action: 'open', url: 'https://example.test/main', label: 'RelinkOnly' }, 'bot-a');
+  const restarted = h.restart();
+  assert.equal((await restarted.humanCommand({ action: 'list' })).spaces[0].pages.length, 0);
+
+  // User relinks the missing page to their own normal window 22 (openedBy: 'user').
+  h.windows.set(22, { id: 22, state: 'normal', focused: false });
+  h.tabs.set(220, { id: 220, windowId: 22, url: 'https://example.test/main' });
+  await restarted.humanCommand({
+    action: 'relink', spaceId: s.spaceId, pageLabel: 'main',
+    tabId: 220, windowId: 22, url: 'https://example.test/main', userConfirmed: true,
+  });
+
+  // Opening a new Agent space must create a fresh dedicated Agent window, never hijacking user window 22.
+  const b = await restarted.command({ action: 'open', url: 'https://example.test/new-agent', label: 'Fresh' }, 'bot-b');
+  assert.notEqual(b.windowId, 22);
+  assert.equal(h.tabs.get(b.tabId).windowId, b.windowId);
+});
+
+test('focus or activation arriving while resume awaits retainBackground pauses the space inside the lock', async () => {
+  const h = setupMulti();
+  const activatedListeners = [];
+  h.chrome.tabs.onActivated = { addListener: fn => activatedListeners.push(fn) };
+  const spaces = createSpaces(h.chrome, h.cdp, { now: h.now, uuid: (() => { let n = 1; return () => `race-${n++}`; })() });
+
+  const a = await spaces.command({ action: 'open', url: 'https://example.test/a', label: 'Race' }, 'bot-a');
+  await spaces.humanCommand({ action: 'handoff', spaceId: a.spaceId });
+  // User switches away so resume passes the initial foreground check.
+  h.windows.set(a.windowId, { id: a.windowId, state: 'normal', focused: false });
+  h.tabs.get(a.tabId).active = false;
+
+  // Pause retainBackground mid-flight while the user switches focus back to Space A.
+  let releaseRetain;
+  const origRetain = h.cdp.retainBackground;
+  h.cdp.retainBackground = async id => {
+    await new Promise(resolve => { releaseRetain = resolve; });
+    return origRetain(id);
+  };
+
+  const resuming = spaces.command({ action: 'resume', spaceId: a.spaceId, userConfirmed: true }, 'bot-a');
+  await new Promise(r => setTimeout(r, 10));
+  assert.ok(releaseRetain, 'resume should be awaiting retainBackground');
+
+  // While resume holds the lock (state still 'user' in store), user focuses window and activates Space A's tab.
+  h.windows.set(a.windowId, { id: a.windowId, state: 'normal', focused: true });
+  h.tabs.get(a.tabId).active = true;
+  h.listeners.focus(a.windowId);
+  for (const fn of activatedListeners) fn({ tabId: a.tabId, windowId: a.windowId });
+
+  releaseRetain();
+  h.cdp.retainBackground = origRetain;
+  await resuming;
+
+  // Queued focus check runs immediately under the space lock, pausing Space A and blocking subsequent guard calls.
+  await assert.rejects(spaces.guard(a.tabId, 'bot-a'), /user/);
+  const st = await spaces.command({ action: 'status', spaceId: a.spaceId }, 'bot-a');
+  assert.equal(st.state, 'user');
+  assert.equal(st.pauseReason, 'window-focused');
+  assert.equal(h.held.has(a.tabId), false);
+});
+
+test('tab group containing a personal tab is never reused, renamed, or recolored by the Space', async () => {
+  const h = setupMulti();
+  const groups = new Map();
+  let nextGroup = 1;
+  h.chrome.tabs.group = async p => {
+    if (p.groupId != null && !groups.has(p.groupId)) throw new Error('No group with id');
+    const id = p.groupId ?? nextGroup++;
+    const winId = p.createProperties?.windowId ?? groups.get(id)?.windowId;
+    groups.set(id, { id, windowId: winId, title: groups.get(id)?.title || '', color: groups.get(id)?.color || 'blue' });
+    for (const tabId of p.tabIds) if (h.tabs.get(tabId)) h.tabs.get(tabId).groupId = id;
+    return id;
+  };
+  h.chrome.tabGroups.get = async id => groups.get(id) || null;
+  h.chrome.tabGroups.update = async (id, patch) => { Object.assign(groups.get(id), patch); };
+  const spaces = createSpaces(h.chrome, h.cdp, { now: h.now, uuid: (() => { let n = 1; return () => `pg-${n++}`; })() });
+
+  const s = await spaces.command({ action: 'open', url: 'https://example.test/task', label: 'Task' }, 'bot-p');
+  const oldGroupId = s.groupId;
+
+  // User moves task tab out and puts a personal tab into the old group, renaming it to "Personal".
+  h.tabs.get(s.tabId).groupId = -1;
+  h.tabs.set(888, { id: 888, windowId: s.windowId, url: 'https://personal.example', groupId: oldGroupId });
+  groups.get(oldGroupId).title = 'Personal';
+  groups.get(oldGroupId).color = 'grey';
+
+  // Adding a new page must abandon oldGroupId, leave "Personal" untouched, and create a fresh exclusive group.
+  const s2 = await spaces.command({ action: 'new-page', spaceId: s.spaceId, pageLabel: 'second', url: 'https://example.test/second' }, 'bot-p');
+  assert.notEqual(s2.groupId, oldGroupId);
+  assert.equal(groups.get(oldGroupId).title, 'Personal');
+  assert.equal(groups.get(oldGroupId).color, 'grey');
+  assert.equal(h.tabs.get(888).groupId, oldGroupId);
+  assert.equal(h.tabs.get(s2.pages[0].tabId).groupId, s2.groupId);
+  assert.equal(h.tabs.get(s2.pages[1].tabId).groupId, s2.groupId);
+
+  // If user later drops a personal tab into the new group too, pausing must not recolor the shared group.
+  h.tabs.set(889, { id: 889, windowId: s.windowId, url: 'https://personal2.example', groupId: s2.groupId });
+  groups.get(s2.groupId).color = 'purple';
+  await spaces.command({ action: 'report', spaceId: s.spaceId, message: 'Check', needsConfirmation: true }, 'bot-p');
+  assert.equal(groups.get(s2.groupId).color, 'purple');
+});

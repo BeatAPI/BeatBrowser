@@ -186,6 +186,15 @@ export function createSpaces(chrome, cdp, {
     return s.groupColor || identityOf(s.owner, s.botName).group || 'blue';
   }
 
+  async function isExclusiveSpaceGroup(s, groupId, memberSet) {
+    if (!Number.isInteger(groupId) || groupId < 0 || !chrome.tabGroups?.get) return false;
+    const existing = await timed(chrome.tabGroups.get(groupId), `chrome.tabGroups.get(${groupId})`, releaseTimeoutMs).catch(() => null);
+    if (!existing || existing.windowId !== s.windowId) return false;
+    const winTabs = await timed(chrome.tabs.query({ windowId: s.windowId }), `chrome.tabs.query(${s.windowId})`, releaseTimeoutMs).catch(() => null);
+    if (!winTabs) return false;
+    return !winTabs.some(t => t.groupId === groupId && !memberSet.has(t.id));
+  }
+
   async function syncSpaceGroup(s) {
     if (!chrome.tabs?.group || !chrome.tabGroups?.update) return;
     if (!Number.isInteger(s.windowId)) { delete s.groupId; return; }
@@ -196,11 +205,11 @@ export function createSpaces(chrome, cdp, {
       if (tab && tab.windowId === s.windowId) memberIds.push(tab.id);
     }
     if (!memberIds.length) { delete s.groupId; return; }
+    const memberSet = new Set(memberIds);
     try {
       let groupId = null;
       if (Number.isInteger(s.groupId) && s.groupId >= 0) {
-        const existing = await timed(chrome.tabGroups.get(s.groupId), `chrome.tabGroups.get(${s.groupId})`, releaseTimeoutMs).catch(() => null);
-        if (existing && existing.windowId === s.windowId) groupId = s.groupId;
+        if (await isExclusiveSpaceGroup(s, s.groupId, memberSet)) groupId = s.groupId;
         else delete s.groupId;
       }
       if (groupId != null) {
@@ -286,14 +295,16 @@ export function createSpaces(chrome, cdp, {
     record(s, state, { reason });
     // Persist the gate before releasing CDP, so the next command cannot proceed.
     await saveSpace(s, undefined, { scheduleAutoClose });
-    if (!TERMINAL.has(state) && Number.isInteger(s.groupId) && s.groupId >= 0 && chrome.tabGroups?.get && chrome.tabGroups?.update) {
-      const existing = await timed(chrome.tabGroups.get(s.groupId), `chrome.tabGroups.get(${s.groupId})`, releaseTimeoutMs).catch(() => null);
-      if (existing && existing.windowId === s.windowId) {
+    if (!TERMINAL.has(state) && Number.isInteger(s.groupId) && s.groupId >= 0 && chrome.tabGroups?.update) {
+      const memberSet = new Set(pages(s).map(p => p.tabId));
+      if (await isExclusiveSpaceGroup(s, s.groupId, memberSet)) {
         await timed(
           chrome.tabGroups.update(s.groupId, { color: groupColorOf(s) }),
           `chrome.tabGroups.update(${s.groupId})`,
           releaseTimeoutMs,
         ).catch(() => {});
+      } else {
+        delete s.groupId;
       }
     }
     await Promise.allSettled(pages(s).map(p => releasePage(p.tabId)));
@@ -401,7 +412,6 @@ export function createSpaces(chrome, cdp, {
   }
 
   async function findReusableAgentWindow() {
-    const spaces = await store.read();
     const candidates = [];
     const pushCandidate = id => {
       if (Number.isInteger(id) && !candidates.includes(id)) candidates.push(id);
@@ -411,17 +421,27 @@ export function createSpaces(chrome, cdp, {
       const got = await timed(chrome.storage.session.get(AGENT_WINDOW_KEY), 'chrome.storage.session.get', storeTimeoutMs).catch(() => ({}));
       pushCandidate(got?.[AGENT_WINDOW_KEY]);
     }
-    for (const sp of Object.values(spaces)) {
-      if (!TERMINAL.has(sp.state) && pages(sp).length) pushCandidate(sp.windowId);
+    const initialSpaces = await store.read();
+    for (const sp of Object.values(initialSpaces)) {
+      if (!TERMINAL.has(sp.state) && pages(sp).some(pg => pg.openedBy === 'agent')) pushCandidate(sp.windowId);
     }
-    const managedTabIds = new Set(Object.values(spaces).flatMap(sp => pages(sp).map(pg => pg.tabId)));
     for (const candidateId of candidates) {
       const win = await timed(chrome.windows.get(candidateId), `chrome.windows.get(${candidateId})`).catch(() => null);
       if (!win || (win.type !== undefined && win.type !== 'normal')) continue;
       const winTabs = await timed(chrome.tabs.query({ windowId: candidateId }), `chrome.tabs.query(${candidateId})`).catch(() => null);
       if (!winTabs || !winTabs.length) continue;
-      // Reuse only a verified pure-task Agent window; never hijack a window containing unmanaged human tabs.
-      if (winTabs.every(t => managedTabIds.has(t.id) || pendingAgentWindowTabs.has(t.id))) {
+      // Read live space membership after async window/tab queries inside the agent-window lock.
+      const liveSpaces = store.peek() || await store.read();
+      const managedTabIds = new Set(Object.values(liveSpaces).flatMap(sp => pages(sp).map(pg => pg.tabId)));
+      const agentTabIds = new Set(
+        Object.values(liveSpaces).flatMap(sp =>
+          pages(sp).filter(pg => pg.openedBy === 'agent' && sp.windowId === candidateId).map(pg => pg.tabId),
+        ),
+      );
+      // Reuse only a verified pure-task Agent window with at least one agent-opened page and zero unmanaged tabs.
+      const allManaged = winTabs.every(t => managedTabIds.has(t.id) || pendingAgentWindowTabs.has(t.id));
+      const hasAgentTab = winTabs.some(t => agentTabIds.has(t.id) || pendingAgentWindowTabs.has(t.id));
+      if (allManaged && hasAgentTab) {
         if (agentWindowId !== candidateId) await setAgentWindowId(candidateId);
         return candidateId;
       }
@@ -525,6 +545,9 @@ export function createSpaces(chrome, cdp, {
       if (p.action === 'adopt') {
         if (p.userConfirmed !== true) fail('Adopting an existing page requires explicit user authorization.');
         if (!Number.isInteger(p.tabId)) fail('Select a valid page to adopt.');
+        if (store.isPartial() && !sessionCreatedTabs.has(p.tabId)) {
+          fail('TaskSpace storage is temporarily unavailable; existing tabs are protected until archived ownership is verified.');
+        }
         if (pendingAdoptedTabs.has(p.tabId)) fail('Page is already managed.');
         pendingAdoptedTabs.add(p.tabId);
         try {
@@ -552,15 +575,17 @@ export function createSpaces(chrome, cdp, {
           pendingAgentPages = Math.max(0, pendingAgentPages - 1);
         };
         try {
-          tab = await timed(
-            chrome.tabs.create({ windowId: s.windowId, url: targetUrl, active: false }),
-            'chrome.tabs.create',
-          );
-          createdTabId = tab.id;
-          pendingAgentWindowTabs.add(createdTabId);
-          pages(s).push({ label, tabId: tab.id, openedBy: 'agent', lastActivityAt: now() });
-          await saveSpace(s);
-          pendingAgentWindowTabs.delete(createdTabId);
+          await withAgentWindowLock(async () => {
+            tab = await timed(
+              chrome.tabs.create({ windowId: s.windowId, url: targetUrl, active: false }),
+              'chrome.tabs.create',
+            );
+            createdTabId = tab.id;
+            pendingAgentWindowTabs.add(createdTabId);
+            pages(s).push({ label, tabId: tab.id, openedBy: 'agent', lastActivityAt: now() });
+            await saveSpace(s);
+            pendingAgentWindowTabs.delete(createdTabId);
+          });
           releaseReservation();
         } finally {
           if (createdTabId != null) pendingAgentWindowTabs.delete(createdTabId);
@@ -901,8 +926,10 @@ export function createSpaces(chrome, cdp, {
             if (!pages(s).some(p => p.tabId === activeTab.id)) return;
           } else if (expectedTabId != null && !pages(s).some(p => p.tabId === expectedTabId)) {
             return;
-          } else if (spaceIds.length > 1) {
-            return;
+          } else {
+            const all = store.peek() || {};
+            const runningInWin = Object.values(all).filter(sp => sp.windowId === windowId && sp.state === 'running').length;
+            if (runningInWin > 1) return;
           }
         } catch { /* Unknown current focus: pause conservatively rather than continuing input. */ }
         await pause(s, 'user', 'window-focused');
@@ -915,13 +942,13 @@ export function createSpaces(chrome, cdp, {
     if (headless) return;
     const cached = store.peek();
     if (cached) {
-      const ids = Object.values(cached).filter(s => s.windowId === windowId && s.state === 'running').map(s => s.id);
+      const ids = Object.values(cached).filter(s => s.windowId === windowId && !TERMINAL.has(s.state)).map(s => s.id);
       if (ids.length) dispatchFocusPause(windowId, ids);
       return;
     }
     void (async () => {
       const spaces = await readSpaces();
-      const ids = Object.values(spaces).filter(s => s.windowId === windowId && s.state === 'running').map(s => s.id);
+      const ids = Object.values(spaces).filter(s => s.windowId === windowId && !TERMINAL.has(s.state)).map(s => s.id);
       if (ids.length) dispatchFocusPause(windowId, ids);
     })().catch(() => {});
   });
@@ -931,7 +958,7 @@ export function createSpaces(chrome, cdp, {
     const cached = store.peek();
     if (cached) {
       const ids = Object.values(cached)
-        .filter(s => s.windowId === windowId && s.state === 'running' && pages(s).some(p => p.tabId === tabId))
+        .filter(s => s.windowId === windowId && !TERMINAL.has(s.state) && pages(s).some(p => p.tabId === tabId))
         .map(s => s.id);
       if (ids.length) dispatchFocusPause(windowId, ids, tabId);
       return;
@@ -939,7 +966,7 @@ export function createSpaces(chrome, cdp, {
     void (async () => {
       const spaces = await readSpaces();
       const ids = Object.values(spaces)
-        .filter(s => s.windowId === windowId && s.state === 'running' && pages(s).some(p => p.tabId === tabId))
+        .filter(s => s.windowId === windowId && !TERMINAL.has(s.state) && pages(s).some(p => p.tabId === tabId))
         .map(s => s.id);
       if (ids.length) dispatchFocusPause(windowId, ids, tabId);
     })().catch(() => {});
