@@ -131,7 +131,7 @@ export function createTaskStore(chrome, {now=Date.now, timeoutMs=DEFAULT_STORE_T
   const unresumedOverride = (protectedTask, candidate) =>
     !resumedAfter(candidate, Number(protectedTask.sequence) || 0)
     && ((protectedTask.state !== 'running' && candidate.state === 'running')
-      || (hasUserHandoff(protectedTask) && !hasUserHandoff(candidate) && candidate.state === 'finished'));
+      || (hasUserHandoff(protectedTask) && !hasUserHandoff(candidate)));
 
   function isNewerTask(a, b) {
     if (!a) return false;

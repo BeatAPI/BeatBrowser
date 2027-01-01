@@ -370,6 +370,7 @@ function createIntegratedHarness({ initialLocal = {}, initialSession = {}, failL
   let localStore = makeLocalStore();
 
   const createdListeners = [];
+  const alarmListeners = [];
   const chrome = {
     storage: mock.chrome.storage,
     debugger: {
@@ -422,7 +423,7 @@ function createIntegratedHarness({ initialLocal = {}, initialSession = {}, failL
     alarms: {
       get: async () => null,
       create: () => {},
-      onAlarm: { addListener: () => {} },
+      onAlarm: { addListener: fn => alarmListeners.push(fn) },
     },
     notifications: { create: async () => {} },
   };
@@ -491,8 +492,10 @@ function createIntegratedHarness({ initialLocal = {}, initialSession = {}, failL
     held,
     get spaces() { return spaces; },
     advance: ms => { now += ms; },
+    triggerAlarm: name => { for (const fn of alarmListeners) fn({ name }); },
     restartWorker({ clearSession = false } = {}) {
       createdListeners.length = 0;
+      alarmListeners.length = 0;
       if (clearSession) {
         for (const k of Object.keys(mock.session)) delete mock.session[k];
       }
@@ -800,6 +803,57 @@ test('partial restart gates destructive finish/stop/close-page on pre-restart sp
   assert.equal(reconciledA.state, 'user');
   assert.equal(reconciledA.pauseReason, 'handoff');
   assert.equal(reconciledA.pages[0].handedToUser, true);
+  assert.equal(h.mock.local.beatTaskArchive.tasks[spaceA.data.spaceId].state, 'user');
+  assert.equal(h.mock.local.beatTaskArchive.tasks[spaceA.data.spaceId].pages[0].handedToUser, true);
+});
+
+test('ownerEnded, bridgeLost and 31-minute maintenance skip unverified partial tasks and preserve handed-off user tabs', async () => {
+  const h = createIntegratedHarness({ failLocal: false });
+
+  // Open space A, then perform a human handoff while session.set/remove fail so disk holds user/handoff
+  // with handedToUser:true while session keeps stale running.
+  const spaceA = await h.send('spaces', { action: 'open', url: 'https://example.test/handed-off-maint', label: 'Handed off maint' }, 'owner-a');
+  assert.equal(spaceA.ok, true);
+  h.mock.control.failSessionSet = true;
+  h.mock.control.failSessionRemove = true;
+  await h.spaces.humanCommand({ action: 'handoff', spaceId: spaceA.data.spaceId });
+  assert.equal(h.mock.local.beatTaskArchive.tasks[spaceA.data.spaceId].state, 'user');
+  assert.equal(h.mock.session.beatTaskSpaces[spaceA.data.spaceId].state, 'running');
+
+  // Restart while local is unreadable (partial=true) and session writes work again.
+  h.mock.control.failSessionSet = false;
+  h.mock.control.failSessionRemove = false;
+  h.mock.control.failLocalGet = true;
+  h.mock.control.failLocalSet = true;
+  h.restartWorker({ clearSession: false });
+
+  // Trigger ownerEnded, bridgeLost, and 31 simulated minutes of lease maintenance while still degraded.
+  await h.spaces.ownerEnded('owner-a', false, [spaceA.data.spaceId]);
+  await h.spaces.bridgeLost();
+  h.advance(31 * 60 * 1000);
+  h.triggerAlarm('beat-space-leases');
+  await h.spaces.humanCommand({ action: 'list' });
+
+  // Handed-off tab must NOT be closed and pre-restart space must NOT be mutated to interrupted/expired.
+  assert.ok(h.tabs.has(spaceA.data.tabId), 'Handed-off tab must remain open after 31m maintenance while partial');
+  assert.equal(h.mock.session.beatTaskSpaces[spaceA.data.spaceId].state, 'running');
+
+  // Even if a partial session already recorded an unverified interrupted/expired transition with higher sequence,
+  // universal reconciliation protects the archived user/handoff + handedToUser state once disk recovers.
+  h.mock.session.beatTaskSpaces[spaceA.data.spaceId].state = 'interrupted';
+  h.mock.session.beatTaskSpaces[spaceA.data.spaceId].pauseReason = 'bridge-disconnected';
+  h.mock.session.beatTaskSpaces[spaceA.data.spaceId].sequence += 10;
+  h.mock.session.beatTaskSpaces[spaceA.data.spaceId].pages[0].handedToUser = false;
+  h.restartWorker({ clearSession: false });
+
+  h.mock.control.failLocalGet = false;
+  h.mock.control.failLocalSet = false;
+  h.advance(5 * 60 * 1000);
+
+  const reconciled = await h.spaces.command({ action: 'status', spaceId: spaceA.data.spaceId }, 'owner-a');
+  assert.equal(reconciled.state, 'user');
+  assert.equal(reconciled.pauseReason, 'handoff');
+  assert.equal(reconciled.pages[0].handedToUser, true);
   assert.equal(h.mock.local.beatTaskArchive.tasks[spaceA.data.spaceId].state, 'user');
   assert.equal(h.mock.local.beatTaskArchive.tasks[spaceA.data.spaceId].pages[0].handedToUser, true);
 });

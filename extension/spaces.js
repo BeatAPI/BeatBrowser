@@ -53,6 +53,7 @@ export function createSpaces(chrome, cdp, {
   const pendingOpensByOwner = new Map();
   const sessionCreatedTabs = new Set();
   const sessionOpenedSpaces = new Set();
+  const isUnverifiedPartial = spaceId => store.isPartial() && !sessionOpenedSpaces.has(spaceId);
   let pendingAgentPages = 0;
 
   const timed = (promise, label, ms = opTimeoutMs) => withTimeout(promise, ms, `Timed out during ${label}.`);
@@ -491,8 +492,7 @@ export function createSpaces(chrome, cdp, {
         return publicSpace(s);
       }
       if (!s || s.owner !== sid) fail('Unknown TaskSpace for this session.');
-      if (store.isPartial() && !sessionOpenedSpaces.has(s.id)
-        && ['finish', 'finish-if-running', 'stop', 'close-page'].includes(p.action)) {
+      if (isUnverifiedPartial(s.id) && ['finish', 'finish-if-running', 'stop', 'close-page'].includes(p.action)) {
         fail('TaskSpace storage is temporarily unavailable; destructive lifecycle actions on pre-existing spaces wait until archived ownership is verified.');
       }
       if (p.action === 'interrupt-if-running') {
@@ -571,7 +571,7 @@ export function createSpaces(chrome, cdp, {
     if (isSpaceLocked(spaceId)) return;
     return withSpaceLock(spaceId, async () => {
       const s = await store.getSpace(spaceId);
-      if (!s) return;
+      if (!s || isUnverifiedPartial(spaceId)) return;
       if (TERMINAL.has(s.state)) {
         if (!Number.isFinite(s.endedAt)) {
           await saveSpace(s);
@@ -879,8 +879,8 @@ export function createSpaces(chrome, cdp, {
     const ids = [...new Set(spaceIds || [])];
     await Promise.allSettled(ids.map(id => withSpaceLock(id, async () => {
       const s = await store.getSpace(id);
-      if (!s || s.owner !== sid || s.state !== 'running') return;
-      if (completed && (!store.isPartial() || sessionOpenedSpaces.has(id))) await finish(s, {});
+      if (!s || isUnverifiedPartial(id) || s.owner !== sid || s.state !== 'running') return;
+      if (completed) await finish(s, {});
       else {
         s.recovered = true;
         await pause(s, 'interrupted', 'owner-disconnected');
@@ -894,7 +894,7 @@ export function createSpaces(chrome, cdp, {
     const runningIds = Object.values(spaces).filter(s => s.state === 'running').map(s => s.id);
     await Promise.allSettled(runningIds.map(id => withSpaceLock(id, async () => {
       const s = await store.getSpace(id);
-      if (!s || s.state !== 'running') return;
+      if (!s || isUnverifiedPartial(id) || s.state !== 'running') return;
       s.recovered = true;
       await pause(s, 'interrupted', 'bridge-disconnected');
     })));
