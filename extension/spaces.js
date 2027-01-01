@@ -51,6 +51,7 @@ export function createSpaces(chrome, cdp, {
   const pendingAlarms = new Set();
   const pendingRemovals = new Set();
   const pendingOpensByOwner = new Map();
+  const sessionCreatedTabs = new Set();
   let pendingAgentPages = 0;
 
   const timed = (promise, label, ms = opTimeoutMs) => withTimeout(promise, ms, `Timed out during ${label}.`);
@@ -205,7 +206,12 @@ export function createSpaces(chrome, cdp, {
     await ensureReady();
     const snapshot = store.peek() || await store.read();
     const hit = Object.values(snapshot).find(s => pages(s).some(p => p.tabId === tabId));
-    if (!hit) return;
+    if (!hit) {
+      if (store.isPartial() && !sessionCreatedTabs.has(tabId)) {
+        fail('TaskSpace storage is temporarily unavailable; existing tabs are protected until archived ownership is verified.');
+      }
+      return;
+    }
     return withSpaceLock(hit.id, async () => {
       const s = await store.getSpace(hit.id);
       if (!s || !pages(s).some(p => p.tabId === tabId)) return;
@@ -691,6 +697,7 @@ export function createSpaces(chrome, cdp, {
 
   chrome.tabs.onRemoved.addListener(tabId => {
     pageActivity.delete(tabId);
+    sessionCreatedTabs.delete(tabId);
     const cached = store.peek();
     if (cached) {
       const ids = Object.values(cached).filter(s => pages(s).some(p => p.tabId === tabId)).map(s => s.id);
@@ -716,6 +723,7 @@ export function createSpaces(chrome, cdp, {
   }
 
   chrome.tabs.onCreated?.addListener(tab => {
+    if (!tab.openerTabId || sessionCreatedTabs.has(tab.openerTabId)) sessionCreatedTabs.add(tab.id);
     if (!tab.openerTabId) return;
     const cached = store.peek();
     if (cached) {

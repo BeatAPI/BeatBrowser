@@ -369,6 +369,7 @@ function createIntegratedHarness({ initialLocal = {}, initialSession = {}, failL
   });
   let localStore = makeLocalStore();
 
+  const createdListeners = [];
   const chrome = {
     storage: mock.chrome.storage,
     debugger: {
@@ -400,6 +401,7 @@ function createIntegratedHarness({ initialLocal = {}, initialSession = {}, failL
         const tabId = nextTabId++;
         const tab = { id: tabId, windowId: p.windowId ?? 1, url: p.url || 'about:blank', title: 'New Tab', active: !!p.active };
         tabs.set(tabId, tab);
+        for (const fn of createdListeners) fn({ ...tab });
         return { ...tab };
       },
       update: async (id, patch) => {
@@ -410,7 +412,7 @@ function createIntegratedHarness({ initialLocal = {}, initialSession = {}, failL
       },
       remove: async id => { tabs.delete(id); },
       query: async p => [...tabs.values()].filter(t => p?.windowId === undefined || t.windowId === p.windowId),
-      onCreated: { addListener: () => {} },
+      onCreated: { addListener: fn => createdListeners.push(fn) },
       onRemoved: { addListener: () => {} },
       onUpdated: { addListener: () => {} },
     },
@@ -490,6 +492,7 @@ function createIntegratedHarness({ initialLocal = {}, initialSession = {}, failL
     get spaces() { return spaces; },
     advance: ms => { now += ms; },
     restartWorker({ clearSession = false } = {}) {
+      createdListeners.length = 0;
       if (clearSession) {
         for (const k of Object.keys(mock.session)) delete mock.session[k];
       }
@@ -637,6 +640,107 @@ test('session-only pause during local outage flushes to healthy disk on restart 
   assert.equal(h.mock.local.beatTaskArchive.tasks[opened.data.spaceId].state, 'user');
   assert.equal(h.mock.local.beatTaskArchive.tasks[opened.data.spaceId].pauseReason, 'handoff');
   assert.equal(h.mock.session.beatTaskMeta, undefined);
+});
+
+test('deleted task ID is retained across first failed local write so task does not reappear after healthy restart', async () => {
+  const h = createIntegratedHarness({ failLocal: false });
+
+  const opened = await h.send('spaces', { action: 'open', url: 'https://example.test/delete-me', label: 'Delete me' }, 'owner-a');
+  assert.equal(opened.ok, true);
+  await h.spaces.humanCommand({ action: 'stop', spaceId: opened.data.spaceId });
+  assert.ok(h.mock.local.beatTaskArchive.tasks[opened.data.spaceId]);
+
+  // First local write failure happens on the cleanup/removeSpace call itself (store was healthy before this call).
+  h.mock.control.failLocalSet = true;
+  await h.spaces.humanCommand({ action: 'cleanup', spaceId: opened.data.spaceId });
+  assert.deepEqual(h.mock.session.beatTaskMeta?.deleted, [opened.data.spaceId]);
+  assert.equal(h.mock.session.beatTaskMeta?.dirty, true);
+
+  // Disk recovers and worker restarts -> deleted task must NOT reappear and must be removed from disk.
+  h.mock.control.failLocalSet = false;
+  h.restartWorker({ clearSession: false });
+  const listed = (await h.spaces.humanCommand({ action: 'list' })).spaces;
+  assert.deepEqual(listed, []);
+  assert.equal(h.mock.local.beatTaskArchive.tasks[opened.data.spaceId], undefined);
+  assert.equal(h.mock.session.beatTaskMeta, undefined);
+});
+
+test('progress report on stale running snapshot never supersedes an archived user handoff pause during reconciliation', async () => {
+  const h = createIntegratedHarness({ failLocal: false });
+
+  const opened = await h.send('spaces', { action: 'open', url: 'https://example.test/report-vs-handoff', label: 'Handoff safe' }, 'owner-a');
+  assert.equal(opened.ok, true);
+
+  // Disk archive has a user handoff pause at sequence N+1 while session still holds running at sequence N.
+  const archived = h.mock.local.beatTaskArchive.tasks[opened.data.spaceId];
+  archived.state = 'user';
+  archived.pauseReason = 'handoff';
+  archived.sequence = (archived.sequence || 1) + 1;
+  archived.updatedAt = 20_000;
+
+  // Restart while local is broken so the worker starts with partial=true and stale running session.
+  h.mock.control.failLocalGet = true;
+  h.mock.control.failLocalSet = true;
+  h.restartWorker({ clearSession: false });
+
+  // Stale running session emits multiple progress reports, pushing sequence and updatedAt far past the archive
+  // without any explicit resume event.
+  h.advance(100);
+  await h.send('spaces', { action: 'report', spaceId: opened.data.spaceId, message: 'step 1' }, 'owner-a');
+  h.advance(100);
+  await h.send('spaces', { action: 'report', spaceId: opened.data.spaceId, message: 'step 2' }, 'owner-a');
+  h.advance(100);
+  await h.send('spaces', { action: 'report', spaceId: opened.data.spaceId, message: 'step 3' }, 'owner-a');
+  assert.ok(h.mock.session.beatTaskSpaces[opened.data.spaceId].sequence > archived.sequence);
+
+  // Disk recovers -> reconciliation must preserve the archived user/handoff pause, not the un-resumed running report.
+  h.mock.control.failLocalGet = false;
+  h.mock.control.failLocalSet = false;
+  h.advance(2_000);
+
+  const status = await h.spaces.command({ action: 'status', spaceId: opened.data.spaceId }, 'owner-a');
+  assert.equal(status.state, 'user');
+  assert.equal(status.pauseReason, 'handoff');
+  assert.equal(h.mock.local.beatTaskArchive.tasks[opened.data.spaceId].state, 'user');
+});
+
+test('unknown pre-existing tabs are gated while archive is partial and released once reconciliation confirms ownership', async () => {
+  const h = createIntegratedHarness({
+    failLocal: false,
+    initialTabs: [{ id: 99, windowId: 50, url: 'https://example.test/ordinary', title: 'Ordinary pre-existing' }],
+  });
+
+  // Open space A and hand it off to the user so its tab is pre-existing and paused on disk.
+  const spaceA = await h.send('spaces', { action: 'open', url: 'https://example.test/handed-off', label: 'Space A' }, 'owner-a');
+  await h.spaces.humanCommand({ action: 'handoff', spaceId: spaceA.data.spaceId });
+
+  // Cold restart with broken disk -> archive is partial (unread).
+  h.mock.control.failLocalGet = true;
+  h.mock.control.failLocalSet = true;
+  h.mock.control.failLocalRemove = true;
+  h.held.clear();
+  h.restartWorker({ clearSession: true });
+
+  // Unrelated session must be blocked from accessing pre-existing handed-off tab A while partial=true.
+  await assert.rejects(h.spaces.guard(spaceA.data.tabId, 'owner-b'), /temporarily unavailable|protected/i);
+  await assert.rejects(h.spaces.guard(99, 'owner-b'), /temporarily unavailable|protected/i);
+
+  // Tabs newly opened in this degraded session (either via spaces open or tabs.create) remain usable.
+  const spaceB = await h.send('spaces', { action: 'open', url: 'https://example.test/new-b', label: 'Space B' }, 'owner-b');
+  assert.equal(spaceB.ok, true);
+  await h.spaces.guard(spaceB.data.tabId, 'owner-b');
+  const freshTab = await h.chrome.tabs.create({ url: 'https://example.test/fresh' });
+  await h.spaces.guard(freshTab.id, 'owner-b');
+
+  // Once disk recovers and reconciliation completes, ordinary pre-existing tab 99 is allowed again
+  // while archived tab A stays protected as belonging to owner-a / recovered.
+  h.mock.control.failLocalGet = false;
+  h.mock.control.failLocalSet = false;
+  h.mock.control.failLocalRemove = false;
+  h.advance(2_000);
+
+  await h.spaces.guard(99, 'owner-b');
+  await assert.rejects(h.spaces.guard(spaceA.data.tabId, 'owner-b'), /another session|recovered/i);
 });
 
 test('stale session snapshot after session write failure never overrides a newer user-paused state across restart', async () => {

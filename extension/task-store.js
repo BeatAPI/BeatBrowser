@@ -105,6 +105,7 @@ export function createTaskStore(chrome, {now=Date.now, timeoutMs=DEFAULT_STORE_T
       await localStore.set({[ARCHIVE]:{version:2,tasks:snapshot}}, {timeoutMs});
     }
     dirty = partial || localStore.isDegraded() || localStore.hasPending(ARCHIVE);
+    if (!dirty) deletedSpaceIds.clear();
     await writeSessionSnapshot(snapshot);
     await syncSessionMeta();
   }
@@ -123,16 +124,20 @@ export function createTaskStore(chrome, {now=Date.now, timeoutMs=DEFAULT_STORE_T
     for (const s of list) await reconcile(s, tabs, identities, groups, fingerprints);
   }
 
+  const resumedAfter = (task, seq) => Array.isArray(task?.events)
+    && task.events.some(e => e.type === 'resumed' && (Number(e.sequence) || 0) > seq);
+
   function isNewerTask(a, b) {
     if (!a) return false;
     if (!b) return true;
+    if (a.state !== 'running' && b.state === 'running' && !resumedAfter(b, Number(a.sequence) || 0)) return true;
+    if (b.state !== 'running' && a.state === 'running' && !resumedAfter(a, Number(b.sequence) || 0)) return false;
     const seqA = Number(a.sequence) || 0;
     const seqB = Number(b.sequence) || 0;
     if (seqA !== seqB) return seqA > seqB;
     const updA = Number(a.updatedAt) || 0;
     const updB = Number(b.updatedAt) || 0;
-    if (updA !== updB) return updA > updB;
-    return b.state === 'running' && a.state !== 'running';
+    return updA > updB;
   }
 
   async function reconcileWithArchive(baseTasks, { hasSession = true, fromStartup = false } = {}) {
@@ -179,7 +184,6 @@ export function createTaskStore(chrome, {now=Date.now, timeoutMs=DEFAULT_STORE_T
 
     await reconcileTasks(toReconcile);
     partial = false;
-    deletedSpaceIds.clear();
     cache = merged;
 
     const migrateGroups = Object.values(cache).some(s => s.groupTitle);
@@ -195,6 +199,7 @@ export function createTaskStore(chrome, {now=Date.now, timeoutMs=DEFAULT_STORE_T
       }
     } else {
       dirty = false;
+      deletedSpaceIds.clear();
       if (needsSessionWrite) await writeSessionSnapshot(cache);
       await syncSessionMeta();
     }
@@ -250,8 +255,11 @@ export function createTaskStore(chrome, {now=Date.now, timeoutMs=DEFAULT_STORE_T
     await ready();
     await syncArchive();
     await enqueueStorage(async () => {
-      if (partial || localStore.isDegraded()) deletedSpaceIds.add(spaceId);
-      if (!cache || !(spaceId in cache)) return;
+      if (!cache || !(spaceId in cache)) {
+        if (partial) { deletedSpaceIds.add(spaceId); await syncSessionMeta(); }
+        return;
+      }
+      deletedSpaceIds.add(spaceId);
       const next = { ...cache };
       delete next[spaceId];
       await commitSnapshot(next);
@@ -359,6 +367,7 @@ export function createTaskStore(chrome, {now=Date.now, timeoutMs=DEFAULT_STORE_T
 
   return {
     ready,
+    isPartial: () => partial,
     peek(){ return (partial || dirty) ? null : cache; },
     async read(){ await ready(); await syncArchive(); return structuredClone(cache || {}); },
     async getSpace(spaceId){ await ready(); await syncArchive(); return cache?.[spaceId] ? structuredClone(cache[spaceId]) : null; },
